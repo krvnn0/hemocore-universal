@@ -2,6 +2,19 @@
 
 A native Blood desktop app for monitoring laptop cooling, editing fan curves and previewing keyboard lighting. This project is independent of [Hemocore for OMEN](https://github.com/krvnn0/hemocore-blood). It has its own binary, desktop entry and presets.
 
+## Compatibility at a glance
+
+**Universal does not mean every laptop can be controlled.** Only the Linux build has been tested. A laptop can report temperatures and fan speeds without allowing software to change its fans or lighting.
+
+| Feature | Linux | Windows | macOS |
+| --- | --- | --- | --- |
+| Desktop interface and preset editing | Build and rendering tested | Experimental, unverified | Experimental, unverified |
+| Device detection and sensor readings | Partial, depends on kernel drivers | Unavailable | Unavailable |
+| Physical fan control | Compatible HP OMEN hardware with the separate daemon | Unavailable | Unavailable |
+| Physical keyboard lighting | Compatible four-zone OMEN keyboards with the daemon and RGB driver | Unavailable | Unavailable |
+
+Check the mode beneath the animated pulse before applying a preset. **Monitoring** and **Preset editor** keep edits local. **Connected** sends changes to the hardware service. If lighting is preview-only, the keyboard graphic changes locally.
+
 ![Cooling dashboard](previews/cooling.png)
 
 [Lighting preview](previews/lighting.png) · [Profile library](previews/profiles.png)
@@ -10,9 +23,7 @@ A native Blood desktop app for monitoring laptop cooling, editing fan curves and
 
 Linux reads the model, motherboard, available platform profiles, supported CPU and GPU temperature sensors, and up to two fan tachometers through sysfs. Fan gauges use a 6200 RPM reference scale. Temperatures and speeds come from the device. A dash means the reading is unavailable.
 
-**Monitoring mode** keeps edits local. **Connected mode** sends changes immediately to an existing compatible Hemocore daemon on /run/hemocore.sock. Physical fan and four-zone RGB control currently rely on that OMEN backend. This installer never installs a privileged service or a kernel driver. A detected fan sensor alone does not imply fan speed control.
-
-Windows and macOS are experimental preset editors with hardware communication disabled. Only Linux builds have been tested.
+The Linux app looks for the [OMEN hardware service](https://github.com/krvnn0/hemocore-blood) at `/run/hemocore.sock`. This installer does not install a privileged service or kernel driver. Other manufacturers require their own control backends, and firmware may restrict access even with a driver.
 
 ## Linux setup
 

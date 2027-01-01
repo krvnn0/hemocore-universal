@@ -787,11 +787,14 @@ fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs { H
 
 // ---------- Live Visual Helpers ----------
 
-fn streamline(x: f32, layer: f32, t: f32, amplitude: f32) -> f32 {
-    let envelope = std.f32.sin(x * std.f32.PI)
-    let swell = std.f32.sin(8.0 * x - t + layer * 2.2)
-    let ripple = std.f32.sin(15.0 * x + t * 0.65 - layer * 1.8)
-    30.0 + (layer - 0.5) * 21.0 + envelope * amplitude * (swell + 0.34 * ripple)
+// A decorative pulse with two trailing contours. Temperature modulates its height.
+fn pulse_trace(x: f32, layer: f32, t: f32, amplitude: f32) -> f32 {
+    let cycle = x * 2.0 - t * 0.22 + layer * 0.035
+    let p = cycle - cycle.floor()
+    let rise = clamp_f32(1.0 - ((p - 0.43) * 19.0).abs(), 0.0, 1.0)
+    let dip = clamp_f32(1.0 - ((p - 0.50) * 18.0).abs(), 0.0, 1.0)
+    let ripple = std.f32.sin(p * 6.283185) * 0.16 + std.f32.sin(p * 12.56637) * 0.12
+    30.0 + layer * 5.0 - amplitude * (rise * 1.85 - dip + ripple)
 }
 
 pub fn motion_gain(seconds: f32) -> f32 {
@@ -865,18 +868,18 @@ struct GaugeSpec {
 fn draw_panel<B>(mut v: ui.View<Msg>, key: str, title: str, right_hint: str, body: |mut ui.View<Msg>| -> B) {
     let card_st = v.style(
         ui.Style.plain()
-            .with_bg(ui.Color.srgb(15u8, 25u8, 30u8, 0.95))
-            .with_border(1.0, ui.Color.srgb(64u8, 116u8, 122u8, 0.52))
+            .with_bg(ui.Color.srgb(31u8, 17u8, 24u8, 0.95))
+            .with_border(1.0, ui.Color.srgb(158u8, 54u8, 76u8, 0.52))
             .with_radius(14.0)
     )
     let hdr_st = v.style(
         ui.Style.plain()
-            .with_color(ui.Color.srgb(108u8, 229u8, 193u8, 1.0))
-            .with_font(ui.Font { size_pt: 11.5, letter_spacing: 1.8 })
+            .with_color(ui.Color.srgb(255u8, 142u8, 159u8, 1.0))
+            .with_font(ui.Font { size_pt: 13.0, letter_spacing: 0.6 })
     )
     let hint_st = v.style(
         ui.Style.plain()
-            .with_color(ui.Color.srgb(148u8, 178u8, 188u8, 0.9))
+            .with_color(ui.Color.srgb(205u8, 176u8, 185u8, 0.9))
             .with_font(ui.Font { size_pt: 11.0 })
     )
     v.col(key, ui.Box.col(10.0).with_pad_all(14.0).with_style(card_st)) { mut v =>
@@ -895,13 +898,13 @@ fn draw_gauge(mut v: ui.View<Msg>, g: GaugeSpec) {
     let spin = g.phase
     let box_st = v.style(
         ui.Style.plain()
-            .with_bg(ui.Color.srgb(12u8, 21u8, 26u8, 0.94))
-            .with_border(1.0, ui.Color.srgb(64u8, 116u8, 122u8, 0.45))
+            .with_bg(ui.Color.srgb(19u8, 12u8, 17u8, 0.94))
+            .with_border(1.0, ui.Color.srgb(158u8, 54u8, 76u8, 0.45))
             .with_radius(12.0)
     )
-    let lbl_st = v.style(ui.Style.plain().with_color(ui.Color.srgb(148u8, 178u8, 188u8, 1.0)).with_font(ui.Font { size_pt: 11.0, letter_spacing: 1.3 }))
-    let big_st = v.style(ui.Style.plain().with_color(ui.Color.srgb(223u8, 237u8, 240u8, 1.0)).with_font(ui.Font { size_pt: 19.0, tabular_digits: true }))
-    let sub_st = v.style(ui.Style.plain().with_color(ui.Color.srgb(148u8, 178u8, 188u8, 1.0)).with_font(ui.Font { size_pt: 11.0, tabular_digits: true }))
+    let lbl_st = v.style(ui.Style.plain().with_color(ui.Color.srgb(205u8, 176u8, 185u8, 1.0)).with_font(ui.Font { size_pt: 11.0, letter_spacing: 1.3 }))
+    let big_st = v.style(ui.Style.plain().with_color(ui.Color.srgb(255u8, 235u8, 238u8, 1.0)).with_font(ui.Font { size_pt: 19.0, tabular_digits: true }))
+    let sub_st = v.style(ui.Style.plain().with_color(ui.Color.srgb(205u8, 176u8, 185u8, 1.0)).with_font(ui.Font { size_pt: 11.0, tabular_digits: true }))
 
     v.col(g.key, ui.Box.col(6.0).with_pad_all(12.0).with_align(.Center).with_style(box_st)) { mut v =>
         v.text("${g.key}_l", g.label, lbl_st)
@@ -915,14 +918,14 @@ fn draw_gauge(mut v: ui.View<Msg>, g: GaugeSpec) {
                 39.0,
                 0.0,
                 2.0 * std.f32.PI,
-                ui.canvas.StrokeStyle { width: 8.5, ink: ui.Color.srgb(34u8, 61u8, 74u8, 0.88) }
+                ui.canvas.StrokeStyle { width: 8.5, ink: ui.Color.srgb(71u8, 37u8, 48u8, 0.88) }
             )
             let start = -0.5 * std.f32.PI
             let sweep = 2.0 * std.f32.PI * (0.03 + 0.97 * lvl)
             let glow_ink = if lvl > 0.78 {
-                ui.Color.srgb(108u8, 229u8, 193u8, 0.88 + 0.12 * pulse)
+                ui.Color.srgb(255u8, 149u8, 100u8, 0.88 + 0.12 * pulse)
             } else {
-                ui.Color.srgb(108u8, 229u8, 193u8, 0.88 + 0.12 * pulse)
+                ui.Color.srgb(255u8, 74u8, 98u8, 0.88 + 0.12 * pulse)
             }
             // Soft outer halo + crisp rounded arc
             c.arc(
@@ -961,7 +964,7 @@ fn draw_gauge(mut v: ui.View<Msg>, g: GaugeSpec) {
                         p1,
                         ui.canvas.StrokeStyle {
                             width: 3.2
-                            ink: ui.Color.srgb(108u8, 229u8, 193u8, 0.85)
+                            ink: ui.Color.srgb(255u8, 74u8, 98u8, 0.85)
                             caps: ui.CAP_ROUND
                         }
                     )
@@ -972,7 +975,7 @@ fn draw_gauge(mut v: ui.View<Msg>, g: GaugeSpec) {
                     4.5,
                     0.0,
                     2.0 * std.f32.PI,
-                    ui.canvas.StrokeStyle { width: 3.0, ink: ui.Color.srgb(148u8, 178u8, 188u8, 0.9) }
+                    ui.canvas.StrokeStyle { width: 3.0, ink: ui.Color.srgb(205u8, 176u8, 185u8, 0.9) }
                 )
             }
         }
@@ -982,29 +985,29 @@ fn draw_gauge(mut v: ui.View<Msg>, g: GaugeSpec) {
 }
 
 fn draw_header(s: AppState, inner_w: f32, mut v: ui.View<Msg>) {
-    let title = v.style(ui.Style.plain().with_color(ui.Color.srgb(231u8, 246u8, 241u8, 1.0)).with_font(ui.Font { size_pt: 21.0, letter_spacing: 1.6 }))
-    let detail = v.style(ui.Style.plain().with_color(ui.Color.srgb(154u8, 184u8, 192u8, 1.0)).with_font(ui.Font { size_pt: 11.0 }))
+    let title = v.style(ui.Style.plain().with_color(ui.Color.srgb(255u8, 243u8, 245u8, 1.0)).with_font(ui.Font { size_pt: 20.0, letter_spacing: 1.4 }))
+    let detail = v.style(ui.Style.plain().with_color(ui.Color.srgb(221u8, 185u8, 194u8, 1.0)).with_font(ui.Font { size_pt: 11.0 }))
     let w = inner_w - 12.0
     let t = s.clock
     let amplitude = clamp_f32(6.0 + s.disp_cpu * 0.092, 6.0, 13.0)
     v.col("mast", ui.Box.col(4.0).with_pad_all(6.0)) { mut v =>
         v.row("identity", ui.Box.row(12.0).with_align(.Center).with_justify(.SpaceBetween)) { mut v =>
-            v.text("brand", "Hemocore   /   Universal", title)
+            v.text("brand", "HEMOCORE   /   Universal", title)
             ui.kit.button(mut v, "motion", if s.motion { "Pause motion" } else { "Resume motion" }, ui.kit.ButtonStyle { size: .Sm }, .Dark, Msg.ToggleMotion)
         }
         v.text("machine", s.machine, detail)
         v.canvas("flow", ui.Size { w: w, h: 60.0 }) { mut c, _tm =>
             let band = 0u64
-            while band < 7u64 {
-                let f = band.to_f32() / 6.0
-                let ink = ui.Color.srgb(108u8, (238.0 - f * 70.0).to_u8(), (189.0 + f * 62.0).to_u8(), 0.72 - f * 0.36)
+            while band < 3u64 {
+                let f = band.to_f32() / 2.0
+                let ink = ui.Color.srgb(255u8, 54u8, 84u8, 0.96 - f * 0.76)
                 let j = 0u64
-                let prev = ui.canvas.Pt { x: 0.0, y: streamline(0.0, f, t, amplitude) }
-                while j < 35u64 {
+                let prev = ui.canvas.Pt { x: 0.0, y: pulse_trace(0.0, f, t, amplitude) }
+                while j < 84u64 {
                     j = j + 1u64
-                    let x = j.to_f32() / 35.0
-                    let next = ui.canvas.Pt { x: x * w, y: streamline(x, f, t, amplitude) }
-                    c.line(prev, next, ui.canvas.StrokeStyle { width: 1.25, ink: ink, caps: ui.CAP_ROUND })
+                    let x = j.to_f32() / 84.0
+                    let next = ui.canvas.Pt { x: x * w, y: pulse_trace(x, f, t, amplitude) }
+                    c.line(prev, next, ui.canvas.StrokeStyle { width: 2.4 - f * 1.4, ink: ink, caps: ui.CAP_ROUND })
                     prev = next
                 }
                 band = band + 1u64
@@ -1023,7 +1026,7 @@ fn draw_vitals_tab(s: AppState, inner_w: f32, mut v: ui.View<Msg>) {
     let card_inner = clamp_f32(inner_w - 32.0, 360.0, 1700.0)
     let seg_w = clamp_f32(card_inner, 360.0, 760.0)
     let slider_w = clamp_f32((card_inner - 180.0) * 0.45, 150.0, 340.0)
-    let dim_st = v.style(ui.Style.plain().with_color(ui.Color.srgb(148u8, 178u8, 188u8, 1.0)).with_font(ui.Font { size_pt: 11.5, tabular_digits: true }))
+    let dim_st = v.style(ui.Style.plain().with_color(ui.Color.srgb(205u8, 176u8, 185u8, 1.0)).with_font(ui.Font { size_pt: 11.5, tabular_digits: true }))
 
     let g1 = GaugeSpec { clock: s.clock, key: "g_cpu", label: "CPU CORE", val_text: if s.cpu_temp <= 0.0 { "—" } else { "${cpu_i} °C" }, sub: "Peak ${s.cpu_peak.round().to_i64()} C", ratio: s.disp_cpu / 100.0 }
     let g2 = GaugeSpec { clock: s.clock, key: "g_gpu", label: "GPU", val_text: gpu_txt, sub: "Temperature", ratio: s.disp_gpu / 100.0 }
@@ -1063,7 +1066,7 @@ fn draw_vitals_tab(s: AppState, inner_w: f32, mut v: ui.View<Msg>) {
         mut v,
         "c_curve",
         "Fan curve",
-        "Click & drag nodes directly on the graph  ·  Live ${live_t.round().to_i64()}C -> ${live_target.round().to_i64()}%",
+        "Drag points to adjust   ·   ${live_t.round().to_i64()} °C → ${live_target.round().to_i64()}%",
         |mut v| {
             let curve_copy = s.curve.clone()
             let act_ix = sel_ix
@@ -1078,7 +1081,7 @@ fn draw_vitals_tab(s: AppState, inner_w: f32, mut v: ui.View<Msg>) {
                 let gw = gx1 - gx0
                 let gh = gy1 - gy0
 
-                fill_rect_canvas(mut c, gx0, gy0, gw, gh, ui.Color.srgb(12u8, 20u8, 25u8, 0.85))
+                fill_rect_canvas(mut c, gx0, gy0, gw, gh, ui.Color.srgb(19u8, 12u8, 17u8, 0.85))
 
                 let g: u64 = 0u64
                 while g <= 4u64 {
@@ -1086,7 +1089,7 @@ fn draw_vitals_tab(s: AppState, inner_w: f32, mut v: ui.View<Msg>) {
                     c.line(
                         ui.canvas.Pt { x: gx0, y: yy },
                         ui.canvas.Pt { x: gx1, y: yy },
-                        ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.srgb(34u8, 61u8, 74u8, 0.40) }
+                        ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.srgb(71u8, 37u8, 48u8, 0.40) }
                     )
                     g = g + 1u64
                 }
@@ -1096,7 +1099,7 @@ fn draw_vitals_tab(s: AppState, inner_w: f32, mut v: ui.View<Msg>) {
                     c.line(
                         ui.canvas.Pt { x: xx, y: gy0 },
                         ui.canvas.Pt { x: xx, y: gy1 },
-                        ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.srgb(34u8, 61u8, 74u8, 0.32) }
+                        ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.srgb(71u8, 37u8, 48u8, 0.32) }
                     )
                     gv = gv + 1u64
                 }
@@ -1109,18 +1112,18 @@ fn draw_vitals_tab(s: AppState, inner_w: f32, mut v: ui.View<Msg>) {
                     let x1 = gx0 + ((p1.temp.to_f32() - 35.0) / 60.0) * gw
                     let y0 = gy1 - (p0.pct.to_f32() / 100.0) * gh
                     let y1 = gy1 - (p1.pct.to_f32() / 100.0) * gh
-                    let fill_ink = ui.Color.srgb(64u8, 116u8, 122u8, 0.24)
+                    let fill_ink = ui.Color.srgb(158u8, 54u8, 76u8, 0.24)
                     c.tri_solid(ui.canvas.Pt { x: x0, y: gy1 }, ui.canvas.Pt { x: x0, y: y0 }, ui.canvas.Pt { x: x1, y: y1 }, fill_ink, 0u32)
                     c.tri_solid(ui.canvas.Pt { x: x0, y: gy1 }, ui.canvas.Pt { x: x1, y: y1 }, ui.canvas.Pt { x: x1, y: gy1 }, fill_ink, 0u32)
                     c.line(
                         ui.canvas.Pt { x: x0, y: y0 },
                         ui.canvas.Pt { x: x1, y: y1 },
-                        ui.canvas.StrokeStyle { width: 6.5, ink: ui.Color.srgb(108u8, 229u8, 193u8, 0.22), caps: ui.CAP_ROUND }
+                        ui.canvas.StrokeStyle { width: 6.5, ink: ui.Color.srgb(255u8, 74u8, 98u8, 0.22), caps: ui.CAP_ROUND }
                     )
                     c.line(
                         ui.canvas.Pt { x: x0, y: y0 },
                         ui.canvas.Pt { x: x1, y: y1 },
-                        ui.canvas.StrokeStyle { width: 2.8, ink: ui.Color.srgb(108u8, 229u8, 193u8, 1.0), caps: ui.CAP_ROUND }
+                        ui.canvas.StrokeStyle { width: 2.8, ink: ui.Color.srgb(255u8, 74u8, 98u8, 1.0), caps: ui.CAP_ROUND }
                     )
                     k = k + 1u64
                 }
@@ -1131,14 +1134,14 @@ fn draw_vitals_tab(s: AppState, inner_w: f32, mut v: ui.View<Msg>) {
                 c.line(
                     ui.canvas.Pt { x: tx, y: gy0 },
                     ui.canvas.Pt { x: tx, y: gy1 },
-                    ui.canvas.StrokeStyle { width: 1.4, ink: ui.Color.srgb(223u8, 237u8, 240u8, 0.55) }
+                    ui.canvas.StrokeStyle { width: 1.4, ink: ui.Color.srgb(255u8, 235u8, 238u8, 0.55) }
                 )
                 c.arc(
                     ui.canvas.Pt { x: tx, y: ty },
                     6.0,
                     0.0,
                     2.0 * std.f32.PI,
-                    ui.canvas.StrokeStyle { width: 3.0, ink: ui.Color.srgb(223u8, 237u8, 240u8, 0.95) }
+                    ui.canvas.StrokeStyle { width: 3.0, ink: ui.Color.srgb(255u8, 235u8, 238u8, 0.95) }
                 )
 
                 // Draggable control nodes
@@ -1154,7 +1157,7 @@ fn draw_vitals_tab(s: AppState, inner_w: f32, mut v: ui.View<Msg>) {
                             10.0,
                             0.0,
                             2.0 * std.f32.PI,
-                            ui.canvas.StrokeStyle { width: 2.5, ink: ui.Color.srgb(108u8, 229u8, 193u8, 0.75) }
+                            ui.canvas.StrokeStyle { width: 2.5, ink: ui.Color.srgb(255u8, 74u8, 98u8, 0.75) }
                         )
                     }
                     c.arc(
@@ -1164,7 +1167,7 @@ fn draw_vitals_tab(s: AppState, inner_w: f32, mut v: ui.View<Msg>) {
                         2.0 * std.f32.PI,
                         ui.canvas.StrokeStyle {
                             width: if is_sel { 3.5 } else { 2.4 }
-                            ink: if is_sel { ui.Color.srgb(255u8, 255u8, 255u8, 1.0) } else { ui.Color.srgb(223u8, 237u8, 240u8, 0.95) }
+                            ink: if is_sel { ui.Color.srgb(255u8, 255u8, 255u8, 1.0) } else { ui.Color.srgb(255u8, 235u8, 238u8, 0.95) }
                         }
                     )
                     ni = ni + 1u64
@@ -1250,14 +1253,14 @@ fn draw_vitals_tab(s: AppState, inner_w: f32, mut v: ui.View<Msg>) {
             let hw = card_inner
             let hh: f32 = 112.0
             v.canvas("hist_canvas", ui.Size { w: hw, h: hh }) { mut c, _tm =>
-                fill_rect_canvas(mut c, 0.0, 0.0, hw, hh, ui.Color.srgb(12u8, 20u8, 25u8, 0.85))
+                fill_rect_canvas(mut c, 0.0, 0.0, hw, hh, ui.Color.srgb(19u8, 12u8, 17u8, 0.85))
                 let gl: u64 = 1u64
                 while gl <= 3u64 {
                     let yy = (gl.to_f32() / 4.0) * hh
                     c.line(
                         ui.canvas.Pt { x: 0.0, y: yy },
                         ui.canvas.Pt { x: hw, y: yy },
-                        ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.srgb(34u8, 61u8, 74u8, 0.35) }
+                        ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.srgb(71u8, 37u8, 48u8, 0.35) }
                     )
                     gl = gl + 1u64
                 }
@@ -1284,7 +1287,7 @@ fn draw_vitals_tab(s: AppState, inner_w: f32, mut v: ui.View<Msg>) {
                             c.line(
                                 ui.canvas.Pt { x: x0, y: g_y0 },
                                 ui.canvas.Pt { x: x1, y: g_y1 },
-                                ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.srgb(148u8, 178u8, 188u8, 0.88), caps: ui.CAP_ROUND }
+                                ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.srgb(205u8, 176u8, 185u8, 0.88), caps: ui.CAP_ROUND }
                             )
                         }
 
@@ -1293,7 +1296,7 @@ fn draw_vitals_tab(s: AppState, inner_w: f32, mut v: ui.View<Msg>) {
                         c.line(
                             ui.canvas.Pt { x: x0, y: c_y0 },
                             ui.canvas.Pt { x: x1, y: c_y1 },
-                            ui.canvas.StrokeStyle { width: 2.4, ink: ui.Color.srgb(108u8, 229u8, 193u8, 0.98), caps: ui.CAP_ROUND }
+                            ui.canvas.StrokeStyle { width: 2.4, ink: ui.Color.srgb(255u8, 74u8, 98u8, 0.98), caps: ui.CAP_ROUND }
                         )
                         hi = hi + 1u64
                     }
@@ -1319,7 +1322,7 @@ fn draw_rgb_tab(s: AppState, inner_w: f32, mut v: ui.View<Msg>) {
         mut v,
         "c_kbd_viz",
         "Keyboard preview",
-        "Click or drag across keyboard to pick zone  ·  Editing: ${target_label}",
+        "Drag to select   /   ${target_label}",
         |mut v| {
             let kw = card_inner
             let kh: f32 = 164.0
@@ -1330,7 +1333,7 @@ fn draw_rgb_tab(s: AppState, inner_w: f32, mut v: ui.View<Msg>) {
             let zone_cols = [zc0, zc1, zc2, zc3]
 
             v.canvas("kbd_canvas", ui.Size { w: kw, h: kh }) { mut c, _tm =>
-                fill_rect_canvas(mut c, 0.0, 0.0, kw, kh, ui.Color.srgb(11u8, 19u8, 24u8, 0.96))
+                fill_rect_canvas(mut c, 0.0, 0.0, kw, kh, ui.Color.srgb(13u8, 9u8, 13u8, 0.96))
                 let pad: f32 = 10.0
                 let zw = (kw - pad * 2.0) / 4.0
                 let rows: u64 = 5u64
@@ -1357,7 +1360,7 @@ fn draw_rgb_tab(s: AppState, inner_w: f32, mut v: ui.View<Msg>) {
                             let cap_fill = if is_wasd {
                                 ui.Color.srgb(zcol.r, zcol.g, zcol.b, 0.58)
                             } else {
-                                ui.Color.srgb(14u8, 24u8, 29u8, 0.90)
+                                ui.Color.srgb(26u8, 15u8, 21u8, 0.90)
                             }
                             c.line(ui.canvas.Pt { x: kx, y: ky + key_h * 0.5 }, ui.canvas.Pt { x: kx + key_w, y: ky + key_h * 0.5 }, ui.canvas.StrokeStyle { width: key_h, ink: cap_fill })
                             let rim = ui.Color.srgb(zcol.r, zcol.g, zcol.b, 0.95)
@@ -1375,7 +1378,7 @@ fn draw_rgb_tab(s: AppState, inner_w: f32, mut v: ui.View<Msg>) {
                         let bx1 = zx + zw - 1.5
                         let by0: f32 = 4.0
                         let by1 = kh - 4.0
-                        let hi_st = ui.canvas.StrokeStyle { width: 2.2, ink: ui.Color.srgb(223u8, 237u8, 240u8, 0.95) }
+                        let hi_st = ui.canvas.StrokeStyle { width: 2.2, ink: ui.Color.srgb(255u8, 235u8, 238u8, 0.95) }
                         c.line(ui.canvas.Pt { x: bx0, y: by0 }, ui.canvas.Pt { x: bx1, y: by0 }, hi_st)
                         c.line(ui.canvas.Pt { x: bx1, y: by0 }, ui.canvas.Pt { x: bx1, y: by1 }, hi_st)
                         c.line(ui.canvas.Pt { x: bx1, y: by1 }, ui.canvas.Pt { x: bx0, y: by1 }, hi_st)
@@ -1517,7 +1520,7 @@ fn draw_rgb_tab(s: AppState, inner_w: f32, mut v: ui.View<Msg>) {
                         let sw_st = v.style(
                             ui.Style.plain()
                                 .with_bg(ui.Color.srgb(sel.r, sel.g, sel.b, 1.0))
-                                .with_border(1.5, ui.Color.srgb(223u8, 237u8, 240u8, 0.85))
+                                .with_border(1.5, ui.Color.srgb(255u8, 235u8, 238u8, 0.85))
                                 .with_radius(8.0)
                         )
                         v.rect("live_swatch", ui.Box.fixed(36.0, 34.0).with_style(sw_st))
@@ -1609,12 +1612,12 @@ fn draw_rgb_tab(s: AppState, inner_w: f32, mut v: ui.View<Msg>) {
 }
 
 fn draw_presets_tab(s: AppState, _inner_w: f32, mut v: ui.View<Msg>) {
-    let txt_st = v.style(ui.Style.plain().with_color(ui.Color.srgb(223u8, 237u8, 240u8, 1.0)).with_font(ui.Font { size_pt: 13.0 }))
-    let dim_st = v.style(ui.Style.plain().with_color(ui.Color.srgb(148u8, 178u8, 188u8, 1.0)).with_font(ui.Font { size_pt: 11.0 }))
+    let txt_st = v.style(ui.Style.plain().with_color(ui.Color.srgb(255u8, 235u8, 238u8, 1.0)).with_font(ui.Font { size_pt: 13.0 }))
+    let dim_st = v.style(ui.Style.plain().with_color(ui.Color.srgb(205u8, 176u8, 185u8, 1.0)).with_font(ui.Font { size_pt: 11.0 }))
     let row_st = v.style(
         ui.Style.plain()
-            .with_bg(ui.Color.srgb(13u8, 21u8, 26u8, 0.88))
-            .with_border(1.0, ui.Color.srgb(64u8, 116u8, 122u8, 0.42))
+            .with_bg(ui.Color.srgb(22u8, 13u8, 18u8, 0.88))
+            .with_border(1.0, ui.Color.srgb(158u8, 54u8, 76u8, 0.42))
             .with_radius(10.0)
     )
 
@@ -1678,12 +1681,16 @@ fn draw_presets_tab(s: AppState, _inner_w: f32, mut v: ui.View<Msg>) {
     if !linux_host() { return }
     draw_panel(mut v, "c_sys_diag", "Device details", s.machine, |mut v| {
         let d_st = if s.online { "Connected" } else { "OFFLINE" }
-        let r_st = if s.rgb_available { "Four zones detected" } else { "Preview only" }
+        let r_st = if s.online && s.rgb_available { "Four zones connected" } else { "Preview only" }
         v.text("diag_caps", s.capabilities, txt_st)
         v.text("diag_1", "Hardware service: ${d_st}", txt_st)
-        v.text("diag_2", "4-Zone Keyboard Driver: ${r_st}", txt_st)
-        v.text("diag_3", "Controller: pwm_enable=${s.pwm_enable}  ·  pwm1=${s.hw_pwm1}/255  ·  pwm2=${s.hw_pwm2}/255", txt_st)
-        v.text("diag_4", "Active Thermal Profile: ${s.profile}  ·  Fan Mode: ${s.fan_mode}", txt_st)
+        v.text("diag_2", "Lighting control: ${r_st}", txt_st)
+        if s.online {
+            v.text("diag_3", "Fan output   ·   Channel 1  ${s.hw_pwm1}/255   ·   Channel 2  ${s.hw_pwm2}/255", txt_st)
+            v.text("diag_4", "Thermal profile   ${s.profile}   /   Fan mode   ${s.fan_mode}", txt_st)
+        } else {
+            v.text("diag_3", "Fan and lighting edits stay local. Hardware control requires a compatible OMEN service.", txt_st)
+        }
         v.row("diag_actions", ui.Box.row(10.0)) { mut v =>
             ui.kit.button(mut v, "btn_poll_now", "Sync Status Now", ui.kit.ButtonStyle { size: .Sm }, .Dark, Msg.Poll)
             if s.online { ui.kit.button(mut v, "btn_reinstall", "Restart Linux daemon", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.AwakenDaemon) }
@@ -1694,8 +1701,8 @@ fn draw_presets_tab(s: AppState, _inner_w: f32, mut v: ui.View<Msg>) {
 fn draw_window(_id: ui.app.Main, s: AppState, mut v: ui.View<Msg>) {
     let vw = v.width()
     let inner_w = clamp_f32(vw - 28.0, 420.0, 1840.0)
-    let root_bg = v.style(ui.Style.plain().with_bg(ui.Color.srgb(11u8, 18u8, 23u8, 1.0)))
-    let foot_st = v.style(ui.Style.plain().with_color(ui.Color.srgb(148u8, 178u8, 188u8, 1.0)).with_font(ui.Font { size_pt: 11.0 }))
+    let root_bg = v.style(ui.Style.plain().with_bg(ui.Color.srgb(13u8, 9u8, 13u8, 1.0)))
+    let foot_st = v.style(ui.Style.plain().with_color(ui.Color.srgb(205u8, 176u8, 185u8, 1.0)).with_font(ui.Font { size_pt: 11.0 }))
 
     v.col("root", ui.Box.fill().with_gap(8.0).with_pad_all(12.0).with_style(root_bg)) { mut v =>
         draw_header(s, inner_w, mut v)
@@ -1706,7 +1713,7 @@ fn draw_window(_id: ui.app.Main, s: AppState, mut v: ui.View<Msg>) {
                     let names = ["Cooling", "Lighting", "Profiles"]
                     for i in 0u64..3u64 {
                         v.col_ix(i, ui.Box { w: .Fixed { pt: 98.0 }, h: .Hug, align: .Center }, |mut v| {
-                            let ink = if i == s.tab { ui.Color.srgb(120u8, 239u8, 204u8, 1.0) } else { ui.Color.srgb(165u8, 190u8, 196u8, 1.0) }
+                            let ink = if i == s.tab { ui.Color.srgb(255u8, 129u8, 144u8, 1.0) } else { ui.Color.srgb(214u8, 181u8, 191u8, 1.0) }
                             let style = v.style(ui.Style { color: .Some(ink), pad: ui.Insets.xy(10.0, 6.0), radius: 6.0, hover_bg: .Some(ink.with_alpha(0.09)) })
                             v.button_styled("select", names[i], style, Msg.SetTab { tab: i })
                         })
@@ -1714,7 +1721,7 @@ fn draw_window(_id: ui.app.Main, s: AppState, mut v: ui.View<Msg>) {
                 }
                 let x = 14.0 + s.slide * 98.0
                 v.canvas("indicator", ui.Size { w: 294.0, h: 4.0 }) { mut c, _tm =>
-                    c.line(ui.canvas.Pt { x, y: 2.0 }, ui.canvas.Pt { x: x + 70.0, y: 2.0 }, ui.canvas.StrokeStyle { ink: ui.Color.srgb(109u8, 231u8, 195u8, 1.0), width: 2.0, caps: ui.CAP_ROUND })
+                    c.line(ui.canvas.Pt { x, y: 2.0 }, ui.canvas.Pt { x: x + 70.0, y: 2.0 }, ui.canvas.StrokeStyle { ink: ui.Color.srgb(255u8, 55u8, 86u8, 1.0), width: 2.0, caps: ui.CAP_ROUND })
                 }
             }
             if vw > 960.0 { v.text("status_footer", s.status_note, foot_st) }

@@ -201,7 +201,7 @@ pub fn default_curve() -> Vec<CurvePt> {
 }
 
 pub fn default_zones() -> Vec<RgbColor> {
-    [hex_to_rgb("6ce5c1"), hex_to_rgb("51c7df"), hex_to_rgb("7298ed"), hex_to_rgb("aa91ee")]
+    [hex_to_rgb("ff274e"), hex_to_rgb("e11240"), hex_to_rgb("b50837"), hex_to_rgb("830d36")]
 }
 
 pub fn interp_curve(pts: [CurvePt], temp: f32) -> f32 {

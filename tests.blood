@@ -25,7 +25,7 @@ test "rpc json formatting and status parsing" {
     let z = default_zones()
     let cmd = fmt_set_rgb(true, "pulse", z, 85, 4)
     assert cmd.contains("\"effect\":\"pulse\"")
-    assert cmd.contains("\"6ce5c1\"")
+    assert cmd.contains("\"ff274e\"")
 
     let sample = r#"{"ok":true,"temps":{"cpu":47.5,"gpu":41.0},"fans":[2100,2200],"pwm":[128,128],"pwm_enable":"1","profile":"balanced","rgb_available":true,"state":{"fan_mode":"curve","fan_pct":[55,55],"curve":[[40,10],[80,90]],"rgb":{"state":true,"effect":"wave","zones":["ff0000","00ff00","0000ff","c80815"],"brightness":90,"speed":6}}}"#
     let parsed = parse_status_json(sample)

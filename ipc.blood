@@ -1,0 +1,628 @@
+namespace hemocore_universal
+
+pub const SLOT_MISC: i32 = 0i32
+pub const SLOT_FAN_MODE: i32 = 1i32
+pub const SLOT_FAN: i32 = 2i32
+pub const SLOT_CURVE: i32 = 3i32
+pub const SLOT_RGB: i32 = 4i32
+
+extern service HcIpc {
+    fn fire(slot: i32, msg: [u8]) -> i32 = "hc_ipc_fire"
+    fn latest_status(mut out: [u8]) -> i32 = "hc_ipc_latest_status"
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct RgbColor {
+    pub r: u8 = 200u8
+    pub g: u8 = 8u8
+    pub b: u8 = 21u8
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct CurvePt {
+    pub temp: i64 = 40
+    pub pct: i64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct TelemetrySample {
+    pub cpu: f32 = 0.0
+    pub gpu: f32 = 0.0
+    pub fan_pct: f32 = 0.0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Preset {
+    pub name: str = ""
+    pub profile: str = "balanced"
+    pub fan_mode: str = "auto"
+    pub fan1: i64 = 50
+    pub fan2: i64 = 50
+    pub curve: Vec<CurvePt> = []
+    pub rgb_on: bool = true
+    pub effect: str = "static"
+    pub zones: Vec<RgbColor> = []
+    pub brightness: i64 = 100
+    pub speed: i64 = 5
+    pub builtin: bool = false
+}
+
+pub struct DaemonStatus {
+    pub online: bool = false
+    pub cpu_temp: f32 = 0.0
+    pub gpu_temp: f32 = 0.0
+    pub fan1_rpm: i64 = 0
+    pub fan2_rpm: i64 = 0
+    pub hw_pwm1: i64 = 0
+    pub hw_pwm2: i64 = 0
+    pub pwm_enable: str = "2"
+    pub profile: str = "balanced"
+    pub rgb_available: bool = false
+    pub fan_mode: str = "auto"
+    pub fan1_pct: i64 = 50
+    pub fan2_pct: i64 = 50
+    pub curve: Vec<CurvePt> = []
+    pub rgb_on: bool = true
+    pub effect: str = "static"
+    pub zones: Vec<RgbColor> = []
+    pub brightness: i64 = 100
+    pub speed: i64 = 5
+}
+
+pub fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+pub fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+fn hex_digit(n: u8) -> str {
+    let digits = "0123456789abcdef"
+    let idx = (n & 15u8).to_u64()
+    digits[idx..idx + 1u64].clone()
+}
+
+fn byte_to_hex(b: u8) -> str {
+    let hi = hex_digit(b >> 4u8)
+    let lo = hex_digit(b & 15u8)
+    "${hi}${lo}"
+}
+
+pub fn rgb_to_hex(c: RgbColor) -> str {
+    "${byte_to_hex(c.r)}${byte_to_hex(c.g)}${byte_to_hex(c.b)}"
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 97u8 + 10u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 65u8 + 10u8) }
+    .None
+}
+
+pub fn parse_hex_rgb(s: str) -> Option<RgbColor> {
+    let t = s.trim()
+    let clean = if t.starts_with("#") { t[1u64..t.len()].clone() } else { t }
+    if clean.len() != 6u64 { return .None }
+    let .Some(r_hi) = hex_val(clean.byte(0u64)) else { return .None }
+    let .Some(r_lo) = hex_val(clean.byte(1u64)) else { return .None }
+    let .Some(g_hi) = hex_val(clean.byte(2u64)) else { return .None }
+    let .Some(g_lo) = hex_val(clean.byte(3u64)) else { return .None }
+    let .Some(b_hi) = hex_val(clean.byte(4u64)) else { return .None }
+    let .Some(b_lo) = hex_val(clean.byte(5u64)) else { return .None }
+    .Some(RgbColor {
+        r: (r_hi << 4u8) | r_lo
+        g: (g_hi << 4u8) | g_lo
+        b: (b_hi << 4u8) | b_lo
+    })
+}
+
+pub fn hex_to_rgb(s: str) -> RgbColor {
+    parse_hex_rgb(s) ?? RgbColor { r: 200u8, g: 8u8, b: 21u8 }
+}
+
+pub fn scale_rgb(c: RgbColor, k: f32) -> RgbColor {
+    let f = clamp_f32(k, 0.0, 1.0)
+    let r = clamp_f32((c.r.to_f32() * f).round(), 0.0, 255.0).to_u8()
+    let g = clamp_f32((c.g.to_f32() * f).round(), 0.0, 255.0).to_u8()
+    let b = clamp_f32((c.b.to_f32() * f).round(), 0.0, 255.0).to_u8()
+    RgbColor { r, g, b }
+}
+
+pub fn hsv_to_rgb(h_in: f32, s_in: f32, v_in: f32) -> RgbColor {
+    let h0 = h_in - h_in.floor()
+    let h = h0 * 6.0
+    let s = clamp_f32(s_in, 0.0, 1.0)
+    let v = clamp_f32(v_in, 0.0, 1.0)
+    let i = h.floor().to_i64()
+    let f = h - h.floor()
+    let p = v * (1.0 - s)
+    let q = v * (1.0 - s * f)
+    let t = v * (1.0 - s * (1.0 - f))
+    let (rf, gf, bf) = if i == 0 {
+        (v, t, p)
+    } else if i == 1 {
+        (q, v, p)
+    } else if i == 2 {
+        (p, v, t)
+    } else if i == 3 {
+        (p, q, v)
+    } else if i == 4 {
+        (t, p, v)
+    } else {
+        (v, p, q)
+    }
+    RgbColor {
+        r: clamp_f32((rf * 255.0).round(), 0.0, 255.0).to_u8()
+        g: clamp_f32((gf * 255.0).round(), 0.0, 255.0).to_u8()
+        b: clamp_f32((bf * 255.0).round(), 0.0, 255.0).to_u8()
+    }
+}
+
+pub fn rgb_to_hsv(c: RgbColor) -> (f32, f32, f32) {
+    let rf = c.r.to_f32() / 255.0
+    let gf = c.g.to_f32() / 255.0
+    let bf = c.b.to_f32() / 255.0
+    let mx0 = if rf > gf { rf } else { gf }
+    let mx = if mx0 > bf { mx0 } else { bf }
+    let mn0 = if rf < gf { rf } else { gf }
+    let mn = if mn0 < bf { mn0 } else { bf }
+    let d = mx - mn
+    let s = if mx <= 0.0001 { 0.0 } else { d / mx }
+    let v = mx
+    if d <= 0.0001 {
+        return (0.0, s, v)
+    }
+    let h_raw = if mx == rf {
+        (gf - bf) / d
+    } else if mx == gf {
+        2.0 + (bf - rf) / d
+    } else {
+        4.0 + (rf - gf) / d
+    }
+    let h_deg = h_raw / 6.0
+    let h = h_deg - h_deg.floor()
+    (h, clamp_f32(s, 0.0, 1.0), clamp_f32(v, 0.0, 1.0))
+}
+
+pub fn default_curve() -> Vec<CurvePt> {
+    [
+        CurvePt { temp: 40, pct: 0 }
+        CurvePt { temp: 50, pct: 25 }
+        CurvePt { temp: 60, pct: 40 }
+        CurvePt { temp: 70, pct: 60 }
+        CurvePt { temp: 80, pct: 85 }
+        CurvePt { temp: 90, pct: 100 }
+    ]
+}
+
+pub fn default_zones() -> Vec<RgbColor> {
+    [hex_to_rgb("6ce5c1"), hex_to_rgb("51c7df"), hex_to_rgb("7298ed"), hex_to_rgb("aa91ee")]
+}
+
+pub fn interp_curve(pts: [CurvePt], temp: f32) -> f32 {
+    if pts.len() == 0u64 { return 0.0 }
+    let first = pts[0u64]
+    if temp <= first.temp.to_f32() { return first.pct.to_f32() }
+    let last = pts[pts.len() - 1u64]
+    if temp >= last.temp.to_f32() { return last.pct.to_f32() }
+    let i: u64 = 0u64
+    while i + 1u64 < pts.len() {
+        let a = pts[i]
+        let b = pts[i + 1u64]
+        let ax = a.temp.to_f32()
+        let bx = b.temp.to_f32()
+        if temp >= ax && temp <= bx {
+            let span = bx - ax
+            if span <= 0.001 { return b.pct.to_f32() }
+            let ratio = (temp - ax) / span
+            return a.pct.to_f32() + (b.pct.to_f32() - a.pct.to_f32()) * ratio
+        }
+        i = i + 1u64
+    }
+    last.pct.to_f32()
+}
+
+pub fn builtin_presets() -> Vec<Preset> {
+    let dark_red = RgbColor { r: 74u8, g: 2u8, b: 16u8 }
+    let arterial = RgbColor { r: 200u8, g: 8u8, b: 21u8 }
+    let scarlet = RgbColor { r: 255u8, g: 30u8, b: 45u8 }
+    [
+        Preset {
+            name: "Quiet desk"
+            profile: "low-power"
+            fan_mode: "auto"
+            fan1: 30
+            fan2: 30
+            curve: default_curve()
+            rgb_on: true
+            effect: "static"
+            zones: [dark_red, dark_red, dark_red, dark_red]
+            brightness: 35
+            speed: 3
+            builtin: true
+        }
+        Preset {
+            name: "Everyday"
+            profile: "balanced"
+            fan_mode: "curve"
+            fan1: 50
+            fan2: 50
+            curve: default_curve()
+            rgb_on: true
+            effect: "pulse"
+            zones: [arterial, arterial, arterial, arterial]
+            brightness: 85
+            speed: 4
+            builtin: true
+        }
+        Preset {
+            name: "Sustained load"
+            profile: "performance"
+            fan_mode: "max"
+            fan1: 100
+            fan2: 100
+            curve: [
+                CurvePt { temp: 40, pct: 35 }
+                CurvePt { temp: 50, pct: 50 }
+                CurvePt { temp: 60, pct: 70 }
+                CurvePt { temp: 70, pct: 88 }
+                CurvePt { temp: 80, pct: 100 }
+                CurvePt { temp: 90, pct: 100 }
+            ]
+            rgb_on: true
+            effect: "thermal"
+            zones: [scarlet, scarlet, scarlet, scarlet]
+            brightness: 100
+            speed: 7
+            builtin: true
+        }
+    ]
+}
+
+// ---------- JSON RPC Formatting ----------
+
+pub fn fmt_get_status() -> str {
+    r#"{"cmd":"get_status","args":{}}"#
+}
+
+pub fn fmt_set_profile(profile: str) -> str {
+    "{\"cmd\":\"set_profile\",\"args\":{\"profile\":\"${profile}\"}}"
+}
+
+pub fn fmt_set_fan_mode(mode: str) -> str {
+    "{\"cmd\":\"set_fan_mode\",\"args\":{\"mode\":\"${mode}\"}}"
+}
+
+pub fn fmt_set_fan_pct(f1: i64, f2: i64) -> str {
+    let a = clamp_i64(f1, 0, 100)
+    let b = clamp_i64(f2, 0, 100)
+    "{\"cmd\":\"set_fan_pct\",\"args\":{\"pct\":[${a},${b}]}}"
+}
+
+pub fn fmt_curve_json(pts: [CurvePt]) -> str {
+    let out = "["
+    let i: u64 = 0u64
+    while i < pts.len() {
+        if i > 0u64 { out.push(",") }
+        let p = pts[i]
+        out.push("[${p.temp},${clamp_i64(p.pct, 0, 100)}]")
+        i = i + 1u64
+    }
+    out.push("]")
+    out
+}
+
+pub fn fmt_set_fan_curve(pts: [CurvePt]) -> str {
+    "{\"cmd\":\"set_fan_curve\",\"args\":{\"curve\":${fmt_curve_json(pts)}}}"
+}
+
+pub fn fmt_zones_json(zones: [RgbColor]) -> str {
+    let z0 = if zones.len() > 0u64 { rgb_to_hex(zones[0u64]) } else { "c80815" }
+    let z1 = if zones.len() > 1u64 { rgb_to_hex(zones[1u64]) } else { z0.clone() }
+    let z2 = if zones.len() > 2u64 { rgb_to_hex(zones[2u64]) } else { z0.clone() }
+    let z3 = if zones.len() > 3u64 { rgb_to_hex(zones[3u64]) } else { z0.clone() }
+    "[\"${z0}\",\"${z1}\",\"${z2}\",\"${z3}\"]"
+}
+
+pub fn fmt_set_rgb(on: bool, effect: str, zones: [RgbColor], brightness: i64, speed: i64) -> str {
+    let st = if on { "true" } else { "false" }
+    let br = clamp_i64(brightness, 0, 100)
+    let sp = clamp_i64(speed, 1, 10)
+    "{\"cmd\":\"set_rgb\",\"args\":{\"state\":${st},\"effect\":\"${effect}\",\"zones\":${fmt_zones_json(zones)},\"brightness\":${br},\"speed\":${sp}}}"
+}
+
+pub fn fmt_apply_preset(p: Preset) -> str {
+    let st = if p.rgb_on { "true" } else { "false" }
+    let f1 = clamp_i64(p.fan1, 0, 100)
+    let f2 = clamp_i64(p.fan2, 0, 100)
+    let br = clamp_i64(p.brightness, 0, 100)
+    let sp = clamp_i64(p.speed, 1, 10)
+    "{\"cmd\":\"apply_preset\",\"args\":{\"preset\":{\"profile\":\"${p.profile}\",\"fan_mode\":\"${p.fan_mode}\",\"fan_pct\":[${f1},${f2}],\"curve\":${fmt_curve_json(p.curve)},\"rgb\":{\"state\":${st},\"effect\":\"${p.effect}\",\"zones\":${fmt_zones_json(p.zones)},\"brightness\":${br},\"speed\":${sp}}}}}"
+}
+
+// ---------- JSON Status Parsing ----------
+
+fn decode_status(raw: str) -> DaemonStatus fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(bytes)
+    let ok = root.bool_or("ok", false)?
+    if !ok {
+        return DaemonStatus { online: false, curve: default_curve(), zones: default_zones() }
+    }
+    let cpu = if root.opt_field("temps")? is .Some(tc) {
+        tc.f64_or("cpu", 0.0)?.to_f32()
+    } else {
+        0.0
+    }
+    let gpu = if root.opt_field("temps")? is .Some(tc) {
+        tc.f64_or("gpu", 0.0)?.to_f32()
+    } else {
+        0.0
+    }
+    let f1: i64 = if root.opt_field("fans")? is .Some(fc) {
+        fc.index(0u64)?.as_i64()?
+    } else {
+        0
+    }
+    let f2: i64 = if root.opt_field("fans")? is .Some(fc) {
+        fc.index(1u64)?.as_i64()?
+    } else {
+        0
+    }
+    let hw_pwm1: i64 = if root.opt_field("pwm")? is .Some(pw) {
+        pw.index(0u64)?.as_i64()?
+    } else {
+        0
+    }
+    let hw_pwm2: i64 = if root.opt_field("pwm")? is .Some(pw) {
+        pw.index(1u64)?.as_i64()?
+    } else {
+        0
+    }
+    let pwm_enable = root.str_or("pwm_enable", "2")?
+    let profile = root.str_or("profile", "balanced")?
+    let rgb_avail = root.bool_or("rgb_available", false)?
+
+    let fan_mode = "auto"
+    let fan1_pct: i64 = 50
+    let fan2_pct: i64 = 50
+    let curve = default_curve()
+    let rgb_on = true
+    let effect = "static"
+    let zones = default_zones()
+    let brightness: i64 = 100
+    let speed: i64 = 5
+
+    if root.opt_field("state")? is .Some(sc) {
+        fan_mode = sc.str_or("fan_mode", "auto")?
+        if sc.opt_field("fan_pct")? is .Some(pc) {
+            fan1_pct = pc.index(0u64)?.as_i64()?
+            fan2_pct = pc.index(1u64)?.as_i64()?
+        }
+        if sc.opt_field("curve")? is .Some(cc) {
+            let parsed_pts = Vec.new<CurvePt>()
+            let elem_cur = cc
+            while elem_cur.next_elem()? is .Some(ptc) {
+                let t = ptc.index(0u64)?.as_f64()?.to_i64()
+                let p = ptc.index(1u64)?.as_f64()?.to_i64()
+                parsed_pts.push(CurvePt { temp: t, pct: clamp_i64(p, 0, 100) })
+            }
+            if parsed_pts.len() >= 2u64 {
+                curve = move parsed_pts
+            }
+        }
+        if sc.opt_field("rgb")? is .Some(rc) {
+            rgb_on = rc.bool_or("state", true)?
+            effect = rc.str_or("effect", "static")?
+            brightness = rc.i64_or("brightness", 100)?
+            speed = rc.i64_or("speed", 5)?
+            if rc.opt_field("zones")? is .Some(zc) {
+                let parsed_z = Vec.new<RgbColor>()
+                let z_iter = zc
+                while z_iter.next_elem()? is .Some(item) {
+                    parsed_z.push(hex_to_rgb(item.as_str()?))
+                }
+                if parsed_z.len() == 4u64 {
+                    zones = move parsed_z
+                }
+            }
+        }
+    }
+
+    DaemonStatus {
+        online: true
+        cpu_temp: cpu
+        gpu_temp: gpu
+        fan1_rpm: f1
+        fan2_rpm: f2
+        hw_pwm1
+        hw_pwm2
+        pwm_enable
+        profile
+        rgb_available: rgb_avail
+        fan_mode
+        fan1_pct
+        fan2_pct
+        curve
+        rgb_on
+        effect
+        zones
+        brightness
+        speed
+    }
+}
+
+pub fn parse_status_json(raw: str) -> Option<DaemonStatus> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    try decode_status(trimmed)
+}
+
+// ---------- Non-Blocking Native Unix Socket IPC ----------
+
+pub fn ipc_fire(slot: i32, payload: str) needs { HcIpc } {
+    if !linux_host() { return }
+    let bytes = std.bytes.of_str(payload)
+    let _ = HcIpc.fire(slot, bytes)
+}
+
+pub fn ipc_cached_status() -> Option<DaemonStatus> needs { HcIpc } {
+    let buf = Vec.filled<u8>(8192u64, 0u8)
+    let n = HcIpc.latest_status(mut buf.items.slice_mut(0u64, 8192u64))
+    if n <= 0i32 { return .None }
+    let slice = buf.slice(0u64, n.to_u64())
+    let txt: Option<str> = try std.text.from_utf8(slice)
+    if move txt is .Some(s) {
+        return parse_status_json(s)
+    }
+    .None
+}
+
+fn read_sysfs_trimmed(path: str) -> Option<str> needs { std.sys.Fs } {
+    let t: Option<str> = try std.sys.Fs.read_text(path)
+    if move t is .Some(s) {
+        return .Some(s.trim())
+    }
+    .None
+}
+
+pub fn poll_daemon_or_fallback() -> DaemonStatus needs { HcIpc, std.sys.Fs } {
+    if !linux_host() {
+        return DaemonStatus { online: false, curve: default_curve(), zones: default_zones() }
+    }
+    if ipc_cached_status() is .Some(st) {
+        if st.online {
+            return move st
+        }
+    }
+    let cpu: f32 = 0.0
+    let gpu: f32 = 0.0
+    let f1: i64 = -1
+    let f2: i64 = -1
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("/sys/class/hwmon")
+    if move entries is .Some(list) {
+        let i = 0u64
+        while i < list.len() {
+            let dir = "/sys/class/hwmon/${list[i].name}"
+            let nm = read_sysfs_trimmed("${dir}/name") ?? ""
+            if cpu_source(nm) || gpu_source(nm) {
+                let raw = read_sysfs_trimmed("${dir}/temp1_input") ?? ""
+                let parsed: Option<i64> = try std.num.parse_i64(raw)
+                if parsed is .Some(milli) {
+                    let value = milli.to_f32() / 1000.0
+                    if cpu_source(nm) && value > cpu { cpu = value }
+                    if gpu_source(nm) && value > gpu { gpu = value }
+                }
+            }
+            let channel = 1u64
+            while channel <= 4u64 && f2 < 0 {
+                if read_sysfs_trimmed("${dir}/fan${channel}_input") is .Some(raw) {
+                    let rpm: Option<i64> = try std.num.parse_i64(raw)
+                    if rpm is .Some(n) {
+                        if n >= 0 {
+                            if f1 < 0 { f1 = n } else { f2 = n }
+                        }
+                    }
+                }
+                channel = channel + 1u64
+            }
+            i = i + 1u64
+        }
+    }
+    let prof = read_sysfs_trimmed("/sys/firmware/acpi/platform_profile") ?? "balanced"
+    let rgb_ok = read_sysfs_trimmed("/sys/devices/platform/hp_omen_rgb/supported") == .Some("1")
+    DaemonStatus {
+        online: false
+        cpu_temp: cpu
+        gpu_temp: gpu
+        fan1_rpm: f1
+        fan2_rpm: f2
+        profile: prof
+        rgb_available: rgb_ok
+        curve: default_curve()
+        zones: default_zones()
+    }
+}
+
+pub fn linux_host() -> bool {
+    std.os.target_os() == 0u8
+}
+
+pub fn machine_label() -> str needs { std.sys.Fs } {
+    if !linux_host() { return "Local presets only" }
+    let model = read_sysfs_trimmed("/sys/class/dmi/id/product_name") ?? "Unknown laptop"
+    let board = read_sysfs_trimmed("/sys/class/dmi/id/board_name") ?? "unknown"
+    "${model} · Board ${board}"
+}
+
+pub fn restart_daemon() -> bool needs { std.sys.Process } {
+    if !linux_host() { return false }
+    let cmd = std.sys.Command {
+        program: "systemctl"
+        args: ["restart", "hemocore-daemon.service"]
+        cwd: ""
+        stdout: std.sys.Stream.Capture
+        stderr: std.sys.Stream.Capture
+        timeout_ns: 60_000_000_000u64
+    }
+    let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    res.is_some()
+}
+
+pub fn config_folder(os: u8, home: str, appdata: str, xdg: str) -> str {
+    if os == 2u8 && !appdata.is_empty() { return "${appdata}/Hemocore Universal" }
+    if os == 1u8 { return "${home}/Library/Application Support/Hemocore Universal" }
+    if !xdg.is_empty() { return "${xdg}/hemocore-universal" }
+    "${home}/.config/hemocore-universal"
+}
+
+fn presets_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? ".")
+    let base = config_folder(std.os.target_os(), home, std.sys.Env.var("APPDATA") ?? "", std.sys.Env.var("XDG_CONFIG_HOME") ?? "")
+    if !linux_host() { return base }
+    let board = read_sysfs_trimmed("/sys/class/dmi/id/board_name") ?? ""
+    if board.is_empty() || board.contains("/") || board == "." || board == ".." { return base }
+    "${base}/board-${board}"
+}
+
+pub fn load_user_presets() -> Vec<Preset> needs { std.sys.Fs, std.sys.Env } {
+    let dir = presets_dir()
+    let path = "${dir}/presets.json"
+    let raw: Option<str> = try std.sys.Fs.read_text(path)
+    if move raw is .Some(txt) {
+        let parsed: Option<Vec<Preset>> = try std.json.decode<Vec<Preset>>(txt)
+        if move parsed is .Some(list) {
+            return move list
+        }
+    }
+    []
+}
+
+pub fn save_user_presets(list: [Preset]) needs { std.sys.Fs, std.sys.Env } {
+    let dir = presets_dir()
+    let _mk: Option<()> = try std.sys.Fs.make_dir_all(dir)
+    let vec = list.to_vec()
+    let encoded = std.json.encode<Vec<Preset>>(vec)
+    let _wr: Option<()> = try std.sys.write_text("${dir}/presets.json", encoded)
+}
+
+pub fn hardware_summary() -> str needs { std.sys.Fs } {
+    if !linux_host() { return "Local presets only" }
+    let profiles = read_sysfs_trimmed("/sys/firmware/acpi/platform_profile_choices") ?? "unavailable"
+    let rgb = read_sysfs_trimmed("/sys/devices/platform/hp_omen_rgb/supported") == .Some("1")
+    let keyboard = if rgb { "Four zones" } else { "Preview only" }
+    "Keyboard: ${keyboard} · Firmware profiles: ${profiles}"
+}
+
+pub fn cpu_source(name: str) -> bool {
+    name == "coretemp" || name == "k10temp" || name == "zenpower" || name == "cpu_thermal" || name == "x86_pkg_temp"
+}
+
+pub fn gpu_source(name: str) -> bool {
+    name == "amdgpu" || name == "nouveau" || name == "i915" || name == "xe" || name == "nvidia"
+}

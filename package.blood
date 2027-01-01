@@ -1,0 +1,18 @@
+Package {
+    name: "hemocore_universal"
+    version: "0.1.0"
+    entry: "hemocore_universal.main"
+    ffi: Ffi {
+        symbols: ["hc_ipc_fire", "hc_ipc_latest_status"]
+        macos: Link { c_sources: ["offline_ipc.c"] }
+        windows: Link { c_sources: ["offline_ipc.c"] }
+        linux: Link {
+            c_sources: ["unix_ipc.c"]
+            ld_flags: ["-pthread"]
+        }
+    }
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+}

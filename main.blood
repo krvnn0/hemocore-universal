@@ -1,0 +1,1763 @@
+namespace hemocore_universal
+
+pub enum Msg {
+    Poll
+    ToggleMotion
+    SmoothTick
+    SetTab { tab: u64 }
+    SetProfile { idx: u64 }
+    CycleProfile
+    SetFanMode { idx: u64 }
+    ToggleMaxBlast
+    SetFan1 { val: f32 }
+    SetFan2 { val: f32 }
+    QuickFanPct { pct: i64 }
+    ToggleLinkFans
+    CurveDrag { kind: ui.DragKind, rx: f32, ry: f32 }
+    SelectCurveNode { idx: u64 }
+    NudgeCurveNode { delta: i64 }
+    SetCurvePt { idx: u64, val: f32 }
+    CurvePreset { kind: u64 }
+    ClearHistory
+    ToggleRgb
+    SetEffect { idx: u64 }
+    SetBrightness { val: f32 }
+    SetSpeed { val: f32 }
+    SelectZone { idx: u64 }
+    KeyboardDrag { rx: f32 }
+    TogglePaintAllZones
+    HueDrag { rx: f32 }
+    SvDrag { rx: f32, ry: f32 }
+    HexInputChanged { text: str }
+    SetZoneR { val: f32 }
+    SetZoneG { val: f32 }
+    SetZoneB { val: f32 }
+    SyncAllZones
+    ShiftZonesLeft
+    ShiftZonesRight
+    MirrorZones
+    ApplyPalette { idx: u64 }
+    PresetNameChanged { text: str }
+    SavePreset
+    ApplyBuiltin { idx: u64 }
+    ApplyUserPreset { idx: u64 }
+    DeleteUserPreset { idx: u64 }
+    AwakenDaemon
+}
+
+pub struct AppState {
+    pub motion: bool = true
+    pub slide: f32 = 0.0
+    pub last_tick: u64 = 0u64
+    pub clock: f32 = 0.0
+    pub phase1: f32 = 0.0
+    pub phase2: f32 = 0.0
+    pub machine: str = ""
+    pub capabilities: str = ""
+    pub tab: u64 = 0u64
+    pub online: bool = false
+    pub rgb_available: bool = false
+    pub cpu_temp: f32 = 38.0
+    pub gpu_temp: f32 = 0.0
+    pub fan1_rpm: i64 = 0
+    pub fan2_rpm: i64 = 0
+    pub hw_pwm1: i64 = 0
+    pub hw_pwm2: i64 = 0
+    pub pwm_enable: str = "2"
+    // Smooth fluid display values (interpolated at ~60fps)
+    pub disp_cpu: f32 = 38.0
+    pub disp_gpu: f32 = 0.0
+    pub disp_f1: f32 = 0.0
+    pub disp_f2: f32 = 0.0
+    pub cpu_peak: f32 = 38.0
+    pub history: Vec<TelemetrySample> = []
+
+    pub profile: str = "balanced"
+    pub fan_mode: str = "auto"
+    pub prev_fan_mode: str = "auto"
+    pub fan1_pct: i64 = 50
+    pub fan2_pct: i64 = 50
+    pub link_fans: bool = true
+    pub curve: Vec<CurvePt> = []
+    pub active_curve_node: u64 = 2u64
+    pub dragging_curve: bool = false
+
+    pub rgb_on: bool = true
+    pub effect: str = "static"
+    pub zones: Vec<RgbColor> = []
+    pub selected_zone: u64 = 0u64
+    pub paint_all_zones: bool = false
+    pub hue: f32 = 0.988
+    pub sat: f32 = 0.96
+    pub val_v: f32 = 0.78
+    pub hex_input: str = "c80815"
+    pub brightness: i64 = 100
+    pub speed: i64 = 5
+
+    pub preset_input: str = ""
+    pub builtins: Vec<Preset> = []
+    pub user_presets: Vec<Preset> = []
+    pub status_note: str = "Connected to HEMOCORE hardware engine"
+    pub dirty_until_ns: u64 = 0u64
+}
+
+fn sync_hsv_from_selected(mut s: AppState) {
+    let c = if s.selected_zone < s.zones.len() { s.zones[s.selected_zone] } else { RgbColor {} }
+    let (h, st, v) = rgb_to_hsv(c)
+    if st > 0.02 { s.hue = h }
+    s.sat = st
+    s.val_v = v
+    s.hex_input = rgb_to_hex(c)
+}
+
+fn current_duty_pct(st: DaemonStatus) -> f32 {
+    if st.pwm_enable == "0" { return 100.0 }
+    if st.hw_pwm1 > 0 || st.hw_pwm2 > 0 {
+        let avg = (st.hw_pwm1 + st.hw_pwm2).to_f32() * 0.5
+        return clamp_f32((avg / 255.0) * 100.0, 0.0, 100.0)
+    }
+    let rpm_avg = (st.fan1_rpm + st.fan2_rpm).to_f32() * 0.5
+    clamp_f32((rpm_avg / 6200.0) * 100.0, 0.0, 100.0)
+}
+
+fn push_history_sample(mut s: AppState, cpu: f32, gpu: f32, duty: f32) {
+    let sample = TelemetrySample { cpu, gpu, fan_pct: duty }
+    if s.history.len() >= 64u64 {
+        let next = Vec.with_capacity<TelemetrySample>(64u64)
+        let i: u64 = 1u64
+        while i < s.history.len() {
+            next.push(s.history[i])
+            i = i + 1u64
+        }
+        next.push(sample)
+        s.history = move next
+    } else {
+        s.history.push(sample)
+    }
+}
+
+fn init_state() -> AppState needs { HcIpc, std.sys.Fs, std.sys.Env } {
+    let st = poll_daemon_or_fallback()
+    let note = if !linux_host() {
+        "Edit and save local presets · no hardware connection"
+    } else if st.online {
+        "Connected"
+    } else {
+        "Editing locally"
+    }
+    let z0 = if st.zones.len() > 0u64 { st.zones[0u64] } else { RgbColor {} }
+    let (h, sa, vv) = rgb_to_hsv(z0)
+    let duty = current_duty_pct(st)
+    let hist = Vec.with_capacity<TelemetrySample>(64u64)
+    hist.push(TelemetrySample { cpu: st.cpu_temp, gpu: st.gpu_temp, fan_pct: duty })
+    let page = std.sys.Env.var("HEMOCORE_PAGE") ?? "cooling"
+    let start = if page == "lighting" { 1u64 } else if page == "profiles" { 2u64 } else { 0u64 }
+    AppState {
+        tab: start
+        slide: start.to_f32()
+        motion: std.sys.Env.var("HEMOCORE_MOTION") != .Some("off")
+        machine: machine_label()
+        capabilities: hardware_summary()
+        online: st.online
+        rgb_available: st.rgb_available
+        cpu_temp: st.cpu_temp
+        gpu_temp: st.gpu_temp
+        fan1_rpm: st.fan1_rpm
+        fan2_rpm: st.fan2_rpm
+        hw_pwm1: st.hw_pwm1
+        hw_pwm2: st.hw_pwm2
+        pwm_enable: st.pwm_enable
+        disp_cpu: st.cpu_temp
+        disp_gpu: st.gpu_temp
+        disp_f1: st.fan1_rpm.to_f32()
+        disp_f2: st.fan2_rpm.to_f32()
+        cpu_peak: st.cpu_temp
+        history: move hist
+        profile: st.profile
+        fan_mode: st.fan_mode.clone()
+        prev_fan_mode: if st.fan_mode == "max" { "auto" } else { st.fan_mode }
+        fan1_pct: st.fan1_pct
+        fan2_pct: st.fan2_pct
+        link_fans: st.fan1_pct == st.fan2_pct
+        curve: st.curve
+        rgb_on: st.rgb_on
+        effect: st.effect
+        zones: st.zones
+        hue: h
+        sat: sa
+        val_v: vv
+        hex_input: rgb_to_hex(z0)
+        brightness: st.brightness
+        speed: st.speed
+        builtins: builtin_presets()
+        user_presets: load_user_presets()
+        status_note: note
+    }
+}
+
+fn mark_dirty(mut s: AppState) {
+    // Hold local optimistic UI controls for 1.6s so background polls never fight an active drag
+    s.dirty_until_ns = std.perf.now_ns() + 1_600_000_000u64
+}
+
+fn profile_to_idx(p: str) -> u64 {
+    if p == "low-power" { return 0u64 }
+    if p == "performance" { return 2u64 }
+    1u64
+}
+
+fn idx_to_profile(i: u64) -> str {
+    if i == 0u64 { return "low-power" }
+    if i == 2u64 { return "performance" }
+    "balanced"
+}
+
+fn mode_to_idx(m: str) -> u64 {
+    if m == "manual" { return 1u64 }
+    if m == "max" { return 2u64 }
+    if m == "curve" { return 3u64 }
+    0u64
+}
+
+fn idx_to_mode(i: u64) -> str {
+    if i == 1u64 { return "manual" }
+    if i == 2u64 { return "max" }
+    if i == 3u64 { return "curve" }
+    "auto"
+}
+
+fn effect_to_idx(e: str) -> u64 {
+    if e == "pulse" { return 1u64 }
+    if e == "wave" { return 2u64 }
+    if e == "thermal" { return 3u64 }
+    if e == "rainbow" { return 4u64 }
+    if e == "strobe" { return 5u64 }
+    0u64
+}
+
+fn idx_to_effect(i: u64) -> str {
+    if i == 1u64 { return "pulse" }
+    if i == 2u64 { return "wave" }
+    if i == 3u64 { return "thermal" }
+    if i == 4u64 { return "rainbow" }
+    if i == 5u64 { return "strobe" }
+    "static"
+}
+
+fn palette_zones(idx: u64) -> Vec<RgbColor> {
+    if idx == 0u64 {
+        let c = RgbColor { r: 200u8, g: 8u8, b: 21u8 }
+        return [c, c, c, c]
+    }
+    if idx == 1u64 {
+        return [
+            RgbColor { r: 90u8, g: 2u8, b: 16u8 }
+            RgbColor { r: 138u8, g: 6u8, b: 24u8 }
+            RgbColor { r: 176u8, g: 10u8, b: 30u8 }
+            RgbColor { r: 224u8, g: 16u8, b: 48u8 }
+        ]
+    }
+    if idx == 2u64 {
+        return [
+            RgbColor { r: 255u8, g: 30u8, b: 45u8 }
+            RgbColor { r: 200u8, g: 8u8, b: 21u8 }
+            RgbColor { r: 138u8, g: 6u8, b: 24u8 }
+            RgbColor { r: 74u8, g: 2u8, b: 16u8 }
+        ]
+    }
+    if idx == 3u64 {
+        return [
+            RgbColor { r: 255u8, g: 56u8, b: 0u8 }
+            RgbColor { r: 255u8, g: 18u8, b: 24u8 }
+            RgbColor { r: 180u8, g: 4u8, b: 18u8 }
+            RgbColor { r: 255u8, g: 92u8, b: 12u8 }
+        ]
+    }
+    if idx == 4u64 {
+        return [
+            RgbColor { r: 24u8, g: 2u8, b: 8u8 }
+            RgbColor { r: 200u8, g: 8u8, b: 21u8 }
+            RgbColor { r: 255u8, g: 30u8, b: 45u8 }
+            RgbColor { r: 200u8, g: 8u8, b: 21u8 }
+        ]
+    }
+    if idx == 5u64 {
+        return [
+            RgbColor { r: 108u8, g: 0u8, b: 62u8 }
+            RgbColor { r: 196u8, g: 0u8, b: 56u8 }
+            RgbColor { r: 255u8, g: 12u8, b: 68u8 }
+            RgbColor { r: 72u8, g: 0u8, b: 44u8 }
+        ]
+    }
+    if idx == 6u64 {
+        return [
+            RgbColor { r: 0u8, g: 180u8, b: 255u8 }
+            RgbColor { r: 106u8, g: 0u8, b: 255u8 }
+            RgbColor { r: 200u8, g: 8u8, b: 21u8 }
+            RgbColor { r: 255u8, g: 30u8, b: 45u8 }
+        ]
+    }
+    [
+        RgbColor { r: 255u8, g: 0u8, b: 64u8 }
+        RgbColor { r: 255u8, g: 160u8, b: 0u8 }
+        RgbColor { r: 0u8, g: 255u8, b: 128u8 }
+        RgbColor { r: 0u8, g: 128u8, b: 255u8 }
+    ]
+}
+
+// ---------- Non-Blocking Hardware Dispatch ----------
+
+fn push_rgb(mut s: AppState) needs { HcIpc } {
+    mark_dirty(mut s)
+    let cmd = fmt_set_rgb(s.rgb_on, s.effect, s.zones, s.brightness, s.speed)
+    ipc_fire(SLOT_RGB, cmd)
+    s.status_note = "Lighting -> ${s.effect} (${s.brightness}%)"
+}
+
+fn apply_zone_color(mut s: AppState, c: RgbColor, update_hex: bool) needs { HcIpc } {
+    if s.paint_all_zones {
+        s.zones = [c, c, c, c]
+    } else if s.selected_zone < s.zones.len() {
+        s.zones[s.selected_zone] = c
+    }
+    if update_hex {
+        s.hex_input = rgb_to_hex(c)
+    }
+    push_rgb(mut s)
+}
+
+fn apply_preset_state(mut s: AppState, p: Preset) needs { HcIpc } {
+    s.profile = p.profile.clone()
+    s.fan_mode = p.fan_mode.clone()
+    if p.fan_mode != "max" { s.prev_fan_mode = p.fan_mode.clone() }
+    s.fan1_pct = p.fan1
+    s.fan2_pct = p.fan2
+    s.link_fans = p.fan1 == p.fan2
+    s.curve = p.curve.clone()
+    s.rgb_on = p.rgb_on
+    s.effect = p.effect.clone()
+    s.zones = p.zones.clone()
+    s.brightness = p.brightness
+    s.speed = p.speed
+    sync_hsv_from_selected(mut s)
+    mark_dirty(mut s)
+    ipc_fire(SLOT_MISC, fmt_apply_preset(p))
+    s.status_note = "Activated profile '${p.name}'"
+}
+
+fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs { HcIpc, std.sys.Process, std.sys.Fs, std.sys.Env } {
+    match move msg {
+        .ToggleMotion => { s.motion = !s.motion }
+        .SmoothTick => {
+            let now = std.perf.now_ns()
+            let dt = clamp_f32(((now - s.last_tick).to_f64() / 1_000_000_000.0).to_f32(), 0.0, 0.1)
+            s.last_tick = now
+            let gain = if s.motion { motion_gain(dt) } else { 1.0 }
+            s.slide = s.slide + (s.tab.to_f32() - s.slide) * motion_gain(dt * 2.0)
+            if !s.motion { s.slide = s.tab.to_f32() }
+            s.disp_cpu = s.disp_cpu + (s.cpu_temp - s.disp_cpu) * gain
+            s.disp_gpu = s.disp_gpu + (s.gpu_temp - s.disp_gpu) * gain
+            s.disp_f1 = s.disp_f1 + (s.fan1_rpm.to_f32() - s.disp_f1) * gain
+            s.disp_f2 = s.disp_f2 + (s.fan2_rpm.to_f32() - s.disp_f2) * gain
+            if s.motion {
+                s.clock = s.clock + dt
+                s.phase1 = s.phase1 + dt * clamp_f32(s.disp_f1 / 540.0, 0.0, 12.0)
+                s.phase2 = s.phase2 + dt * clamp_f32(s.disp_f2 / 540.0, 0.0, 12.0)
+                if s.phase1 > 6.283185 { s.phase1 = s.phase1 - 6.283185 }
+                if s.phase2 > 6.283185 { s.phase2 = s.phase2 - 6.283185 }
+            }
+        }
+        .Poll => {
+            let st = poll_daemon_or_fallback()
+            s.online = st.online
+            s.rgb_available = st.rgb_available
+            s.cpu_temp = st.cpu_temp
+            s.gpu_temp = st.gpu_temp
+            s.fan1_rpm = st.fan1_rpm
+            s.fan2_rpm = st.fan2_rpm
+            s.hw_pwm1 = st.hw_pwm1
+            s.hw_pwm2 = st.hw_pwm2
+            s.pwm_enable = st.pwm_enable.clone()
+            if st.cpu_temp > s.cpu_peak { s.cpu_peak = st.cpu_temp }
+            push_history_sample(mut s, st.cpu_temp, st.gpu_temp, current_duty_pct(st))
+
+            if !s.dragging_curve && std.perf.now_ns() >= s.dirty_until_ns && st.online {
+                s.profile = st.profile
+                s.fan_mode = st.fan_mode
+                s.fan1_pct = st.fan1_pct
+                s.fan2_pct = st.fan2_pct
+                s.curve = st.curve
+                s.rgb_on = st.rgb_on
+                s.effect = st.effect
+                s.zones = st.zones
+                s.brightness = st.brightness
+                s.speed = st.speed
+                sync_hsv_from_selected(mut s)
+            }
+        }
+        .SetTab { tab } => { s.tab = tab }
+        .SetProfile { idx } => {
+            let p = idx_to_profile(idx)
+            s.profile = p.clone()
+            mark_dirty(mut s)
+            ipc_fire(SLOT_MISC, fmt_set_profile(p))
+            s.status_note = "ACPI Thermal Profile -> ${s.profile}"
+        }
+        .CycleProfile => {
+            let next_ix = (profile_to_idx(s.profile) + 1u64) % 3u64
+            let p = idx_to_profile(next_ix)
+            s.profile = p.clone()
+            mark_dirty(mut s)
+            ipc_fire(SLOT_MISC, fmt_set_profile(p))
+            s.status_note = "ACPI Thermal Profile -> ${s.profile}"
+        }
+        .SetFanMode { idx } => {
+            let m = idx_to_mode(idx)
+            if m != "max" { s.prev_fan_mode = m.clone() }
+            s.fan_mode = m.clone()
+            mark_dirty(mut s)
+            ipc_fire(SLOT_FAN_MODE, fmt_set_fan_mode(m))
+            if s.fan_mode == "manual" {
+                ipc_fire(SLOT_FAN, fmt_set_fan_pct(s.fan1_pct, s.fan2_pct))
+            } else if s.fan_mode == "curve" {
+                ipc_fire(SLOT_CURVE, fmt_set_fan_curve(s.curve))
+            }
+            s.status_note = "Fan mode -> ${s.fan_mode}"
+        }
+        .ToggleMaxBlast => {
+            if s.fan_mode == "max" {
+                let restore = if s.prev_fan_mode == "max" { "auto" } else { s.prev_fan_mode.clone() }
+                s.fan_mode = restore.clone()
+                mark_dirty(mut s)
+                ipc_fire(SLOT_FAN_MODE, fmt_set_fan_mode(restore))
+                s.status_note = "Disengaged Maximum -> ${s.fan_mode}"
+            } else {
+                s.prev_fan_mode = s.fan_mode.clone()
+                s.fan_mode = "max"
+                mark_dirty(mut s)
+                ipc_fire(SLOT_FAN_MODE, fmt_set_fan_mode("max"))
+                s.status_note = "MAX BLAST ENGAGED (100% EC Cooling)"
+            }
+        }
+        .SetFan1 { val } => {
+            let v = clamp_i64(val.round().to_i64(), 0, 100)
+            s.fan1_pct = v
+            if s.link_fans { s.fan2_pct = v }
+            s.fan_mode = "manual"
+            s.prev_fan_mode = "manual"
+            mark_dirty(mut s)
+            ipc_fire(SLOT_FAN_MODE, fmt_set_fan_mode("manual"))
+            ipc_fire(SLOT_FAN, fmt_set_fan_pct(s.fan1_pct, s.fan2_pct))
+            s.status_note = "Manual PWM -> ${s.fan1_pct}% / ${s.fan2_pct}%"
+        }
+        .SetFan2 { val } => {
+            let v = clamp_i64(val.round().to_i64(), 0, 100)
+            s.fan2_pct = v
+            if s.link_fans { s.fan1_pct = v }
+            s.fan_mode = "manual"
+            s.prev_fan_mode = "manual"
+            mark_dirty(mut s)
+            ipc_fire(SLOT_FAN_MODE, fmt_set_fan_mode("manual"))
+            ipc_fire(SLOT_FAN, fmt_set_fan_pct(s.fan1_pct, s.fan2_pct))
+            s.status_note = "Manual PWM -> ${s.fan1_pct}% / ${s.fan2_pct}%"
+        }
+        .QuickFanPct { pct } => {
+            let v = clamp_i64(pct, 0, 100)
+            s.fan1_pct = v
+            s.fan2_pct = v
+            s.fan_mode = "manual"
+            s.prev_fan_mode = "manual"
+            mark_dirty(mut s)
+            ipc_fire(SLOT_FAN_MODE, fmt_set_fan_mode("manual"))
+            ipc_fire(SLOT_FAN, fmt_set_fan_pct(v, v))
+            s.status_note = "Manual PWM -> ${v}%"
+        }
+        .ToggleLinkFans => {
+            s.link_fans = !s.link_fans
+            if s.link_fans {
+                s.fan2_pct = s.fan1_pct
+                if s.fan_mode == "manual" {
+                    mark_dirty(mut s)
+                    ipc_fire(SLOT_FAN, fmt_set_fan_pct(s.fan1_pct, s.fan2_pct))
+                }
+            }
+        }
+        .CurveDrag { kind, rx, ry } => {
+            if s.curve.len() >= 2u64 {
+                // Map canvas padded ratios back into (35..95 C, 0..100 %)
+                let norm_x = clamp_f32((rx - 0.03) / 0.94, 0.0, 1.0)
+                let norm_y = clamp_f32((ry - 0.08) / 0.84, 0.0, 1.0)
+                let target_temp = 35.0 + norm_x * 60.0
+                let target_pct = clamp_i64(((1.0 - norm_y) * 100.0).round().to_i64(), 0, 100)
+
+                if kind is .Start {
+                    // Lock onto the closest node at press time
+                    let best: u64 = 0u64
+                    let best_d: f32 = 999999.0
+                    let i: u64 = 0u64
+                    while i < s.curve.len() {
+                        let dx = (s.curve[i].temp.to_f32() - target_temp) / 60.0
+                        let dy = (s.curve[i].pct.to_f32() - target_pct.to_f32()) / 100.0
+                        let dist = dx * dx + dy * dy
+                        if dist < best_d {
+                            best_d = dist
+                            best = i
+                        }
+                        i = i + 1u64
+                    }
+                    s.active_curve_node = best
+                    s.dragging_curve = true
+                } else if kind is .End || kind is .Cancel {
+                    s.dragging_curve = false
+                }
+
+                let ix = s.active_curve_node
+                if ix < s.curve.len() {
+                    let min_t: i64 = if ix == 0u64 { 35 } else { s.curve[ix - 1u64].temp + 3 }
+                    let max_t: i64 = if ix + 1u64 >= s.curve.len() { 95 } else { s.curve[ix + 1u64].temp - 3 }
+                    let new_t = clamp_i64(target_temp.round().to_i64(), min_t, max_t)
+                    s.curve[ix] = CurvePt { temp: new_t, pct: target_pct }
+                    s.fan_mode = "curve"
+                    s.prev_fan_mode = "curve"
+                    mark_dirty(mut s)
+                    ipc_fire(SLOT_FAN_MODE, fmt_set_fan_mode("curve"))
+                    ipc_fire(SLOT_CURVE, fmt_set_fan_curve(s.curve))
+                    s.status_note = "Custom curve Node ${ix + 1u64}: ${new_t} C -> ${target_pct}%"
+                }
+            }
+        }
+        .SelectCurveNode { idx } => {
+            if idx < s.curve.len() { s.active_curve_node = idx }
+        }
+        .NudgeCurveNode { delta } => {
+            let ix = s.active_curve_node
+            if ix < s.curve.len() {
+                let cur = s.curve[ix]
+                let np = clamp_i64(cur.pct + delta, 0, 100)
+                s.curve[ix] = CurvePt { temp: cur.temp, pct: np }
+                s.fan_mode = "curve"
+                mark_dirty(mut s)
+                ipc_fire(SLOT_FAN, fmt_set_fan_mode("curve"))
+                ipc_fire(SLOT_CURVE, fmt_set_fan_curve(s.curve))
+                s.status_note = "Custom curve Node ${ix + 1u64}: ${cur.temp} C -> ${np}%"
+            }
+        }
+        .SetCurvePt { idx, val } => {
+            if idx < s.curve.len() {
+                s.active_curve_node = idx
+                let pct = clamp_i64(val.round().to_i64(), 0, 100)
+                let old = s.curve[idx]
+                s.curve[idx] = CurvePt { temp: old.temp, pct }
+                s.fan_mode = "curve"
+                s.prev_fan_mode = "curve"
+                mark_dirty(mut s)
+                ipc_fire(SLOT_FAN, fmt_set_fan_mode("curve"))
+                ipc_fire(SLOT_CURVE, fmt_set_fan_curve(s.curve))
+                s.status_note = "Custom curve (${old.temp} C -> ${pct}%)"
+            }
+        }
+        .CurvePreset { kind } => {
+            s.curve = if kind == 0u64 {
+                [
+                    CurvePt { temp: 40, pct: 0 }
+                    CurvePt { temp: 50, pct: 15 }
+                    CurvePt { temp: 60, pct: 28 }
+                    CurvePt { temp: 70, pct: 45 }
+                    CurvePt { temp: 80, pct: 68 }
+                    CurvePt { temp: 90, pct: 90 }
+                ]
+            } else if kind == 1u64 {
+                default_curve()
+            } else if kind == 2u64 {
+                [
+                    CurvePt { temp: 40, pct: 20 }
+                    CurvePt { temp: 50, pct: 36 }
+                    CurvePt { temp: 60, pct: 52 }
+                    CurvePt { temp: 70, pct: 68 }
+                    CurvePt { temp: 80, pct: 84 }
+                    CurvePt { temp: 90, pct: 100 }
+                ]
+            } else {
+                [
+                    CurvePt { temp: 40, pct: 32 }
+                    CurvePt { temp: 50, pct: 50 }
+                    CurvePt { temp: 60, pct: 70 }
+                    CurvePt { temp: 70, pct: 88 }
+                    CurvePt { temp: 80, pct: 100 }
+                    CurvePt { temp: 90, pct: 100 }
+                ]
+            }
+            s.fan_mode = "curve"
+            s.prev_fan_mode = "curve"
+            mark_dirty(mut s)
+            ipc_fire(SLOT_FAN, fmt_set_fan_mode("curve"))
+            ipc_fire(SLOT_CURVE, fmt_set_fan_curve(s.curve))
+            s.status_note = "Activated Custom curve preset"
+        }
+        .ClearHistory => {
+            s.history.clear()
+            s.cpu_peak = s.cpu_temp
+            push_history_sample(mut s, s.cpu_temp, s.gpu_temp, (s.fan1_pct + s.fan2_pct).to_f32() * 0.5)
+        }
+        .ToggleRgb => {
+            s.rgb_on = !s.rgb_on
+            push_rgb(mut s)
+        }
+        .SetEffect { idx } => {
+            s.effect = idx_to_effect(idx)
+            push_rgb(mut s)
+        }
+        .SetBrightness { val } => {
+            s.brightness = clamp_i64(val.round().to_i64(), 0, 100)
+            push_rgb(mut s)
+        }
+        .SetSpeed { val } => {
+            s.speed = clamp_i64(val.round().to_i64(), 1, 10)
+            push_rgb(mut s)
+        }
+        .SelectZone { idx } => {
+            if idx < 4u64 {
+                s.selected_zone = idx
+                sync_hsv_from_selected(mut s)
+            }
+        }
+        .KeyboardDrag { rx } => {
+            let z = clamp_i64((clamp_f32(rx, 0.0, 0.999) * 4.0).floor().to_i64(), 0, 3).to_u64()
+            if z != s.selected_zone {
+                s.selected_zone = z
+                sync_hsv_from_selected(mut s)
+            }
+        }
+        .TogglePaintAllZones => {
+            s.paint_all_zones = !s.paint_all_zones
+            if s.paint_all_zones && s.selected_zone < s.zones.len() {
+                let c = s.zones[s.selected_zone]
+                s.zones = [c, c, c, c]
+                push_rgb(mut s)
+            }
+        }
+        .HueDrag { rx } => {
+            s.hue = clamp_f32(rx, 0.0, 0.999)
+            if s.sat < 0.08 { s.sat = 0.95 }
+            if s.val_v < 0.08 { s.val_v = 0.90 }
+            let c = hsv_to_rgb(s.hue, s.sat, s.val_v)
+            apply_zone_color(mut s, c, true)
+        }
+        .SvDrag { rx, ry } => {
+            s.sat = clamp_f32(rx, 0.0, 1.0)
+            s.val_v = clamp_f32(1.0 - ry, 0.0, 1.0)
+            let c = hsv_to_rgb(s.hue, s.sat, s.val_v)
+            apply_zone_color(mut s, c, true)
+        }
+        .HexInputChanged { text } => {
+            s.hex_input = text.clone()
+            if parse_hex_rgb(text) is .Some(c) {
+                let (h, sa, vv) = rgb_to_hsv(c)
+                if sa > 0.02 { s.hue = h }
+                s.sat = sa
+                s.val_v = vv
+                apply_zone_color(mut s, c, false)
+            }
+        }
+        .SetZoneR { val } => {
+            let cur = if s.selected_zone < s.zones.len() { s.zones[s.selected_zone] } else { RgbColor {} }
+            let c = RgbColor { r: clamp_f32(val.round(), 0.0, 255.0).to_u8(), g: cur.g, b: cur.b }
+            let (h, sa, vv) = rgb_to_hsv(c)
+            if sa > 0.02 { s.hue = h }
+            s.sat = sa
+            s.val_v = vv
+            apply_zone_color(mut s, c, true)
+        }
+        .SetZoneG { val } => {
+            let cur = if s.selected_zone < s.zones.len() { s.zones[s.selected_zone] } else { RgbColor {} }
+            let c = RgbColor { r: cur.r, g: clamp_f32(val.round(), 0.0, 255.0).to_u8(), b: cur.b }
+            let (h, sa, vv) = rgb_to_hsv(c)
+            if sa > 0.02 { s.hue = h }
+            s.sat = sa
+            s.val_v = vv
+            apply_zone_color(mut s, c, true)
+        }
+        .SetZoneB { val } => {
+            let cur = if s.selected_zone < s.zones.len() { s.zones[s.selected_zone] } else { RgbColor {} }
+            let c = RgbColor { r: cur.r, g: cur.g, b: clamp_f32(val.round(), 0.0, 255.0).to_u8() }
+            let (h, sa, vv) = rgb_to_hsv(c)
+            if sa > 0.02 { s.hue = h }
+            s.sat = sa
+            s.val_v = vv
+            apply_zone_color(mut s, c, true)
+        }
+        .SyncAllZones => {
+            if s.selected_zone < s.zones.len() {
+                let c = s.zones[s.selected_zone]
+                s.zones = [c, c, c, c]
+                push_rgb(mut s)
+            }
+        }
+        .ShiftZonesLeft => {
+            if s.zones.len() == 4u64 {
+                s.zones = [s.zones[1u64], s.zones[2u64], s.zones[3u64], s.zones[0u64]]
+                sync_hsv_from_selected(mut s)
+                push_rgb(mut s)
+            }
+        }
+        .ShiftZonesRight => {
+            if s.zones.len() == 4u64 {
+                s.zones = [s.zones[3u64], s.zones[0u64], s.zones[1u64], s.zones[2u64]]
+                sync_hsv_from_selected(mut s)
+                push_rgb(mut s)
+            }
+        }
+        .MirrorZones => {
+            if s.zones.len() == 4u64 {
+                s.zones = [s.zones[3u64], s.zones[2u64], s.zones[1u64], s.zones[0u64]]
+                sync_hsv_from_selected(mut s)
+                push_rgb(mut s)
+            }
+        }
+        .ApplyPalette { idx } => {
+            s.zones = palette_zones(idx)
+            sync_hsv_from_selected(mut s)
+            push_rgb(mut s)
+        }
+        .PresetNameChanged { text } => {
+            s.preset_input = text
+        }
+        .SavePreset => {
+            let nm = s.preset_input.trim()
+            if nm.is_empty() {
+                s.status_note = "Type a preset name before saving"
+            } else {
+                let p = Preset {
+                    name: nm.clone()
+                    profile: s.profile.clone()
+                    fan_mode: s.fan_mode.clone()
+                    fan1: s.fan1_pct
+                    fan2: s.fan2_pct
+                    curve: s.curve.clone()
+                    rgb_on: s.rgb_on
+                    effect: s.effect.clone()
+                    zones: s.zones.clone()
+                    brightness: s.brightness
+                    speed: s.speed
+                    builtin: false
+                }
+                s.user_presets.push(move p)
+                save_user_presets(s.user_presets)
+                s.preset_input = ""
+                s.status_note = "Saved custom preset '${nm}'"
+            }
+        }
+        .ApplyBuiltin { idx } => {
+            if idx < s.builtins.len() {
+                let p = s.builtins[idx].clone()
+                apply_preset_state(mut s, p)
+            }
+        }
+        .ApplyUserPreset { idx } => {
+            if idx < s.user_presets.len() {
+                let p = s.user_presets[idx].clone()
+                apply_preset_state(mut s, p)
+            }
+        }
+        .DeleteUserPreset { idx } => {
+            if idx < s.user_presets.len() {
+                let next = Vec.new<Preset>()
+                let i: u64 = 0u64
+                while i < s.user_presets.len() {
+                    if i != idx { next.push(s.user_presets[i].clone()) }
+                    i = i + 1u64
+                }
+                s.user_presets = move next
+                save_user_presets(s.user_presets)
+                s.status_note = "Deleted custom preset"
+            }
+        }
+        .AwakenDaemon => {
+            if restart_daemon() {
+                let st = poll_daemon_or_fallback()
+                s.online = st.online
+                s.rgb_available = st.rgb_available
+                s.status_note = "Daemon restart requested"
+            } else {
+                s.status_note = "Restart failed · check the installed service"
+            }
+        }
+    }
+}
+
+// ---------- Live Visual Helpers ----------
+
+fn streamline(x: f32, layer: f32, t: f32, amplitude: f32) -> f32 {
+    let envelope = std.f32.sin(x * std.f32.PI)
+    let swell = std.f32.sin(8.0 * x - t + layer * 2.2)
+    let ripple = std.f32.sin(15.0 * x + t * 0.65 - layer * 1.8)
+    30.0 + (layer - 0.5) * 21.0 + envelope * amplitude * (swell + 0.34 * ripple)
+}
+
+pub fn motion_gain(seconds: f32) -> f32 {
+    1.0 - std.f32.exp(-clamp_f32(seconds, 0.0, 0.2) * 8.0)
+}
+
+fn preview_zone_rgb(s: AppState, zone_ix: u64, t_sec: f32) -> RgbColor {
+    if !s.rgb_on {
+        return RgbColor { r: 24u8, g: 8u8, b: 12u8 }
+    }
+    let base = if zone_ix < s.zones.len() { s.zones[zone_ix] } else { RgbColor {} }
+    let bri = clamp_f32(s.brightness.to_f32() / 100.0, 0.0, 1.0)
+    let sp = 0.3 + s.speed.to_f32() * 0.25
+    let ph0 = t_sec * sp * 0.4
+    let ph = ph0 - ph0.floor()
+    if s.effect == "pulse" {
+        let a = (ph - 0.10) / 0.035
+        let b = (ph - 0.27) / 0.040
+        let env = clamp_f32(std.f32.exp(-0.5 * a * a) + 0.7 * std.f32.exp(-0.5 * b * b), 0.0, 1.0)
+        return scale_rgb(base, bri * (0.14 + 0.86 * env))
+    }
+    if s.effect == "wave" {
+        let arg = 2.0 * std.f32.PI * (ph - zone_ix.to_f32() * 0.16)
+        let w = 0.5 + 0.5 * std.f32.sin(arg)
+        return scale_rgb(base, bri * (0.14 + 0.86 * w * w))
+    }
+    if s.effect == "rainbow" {
+        let h = ph + zone_ix.to_f32() * 0.08
+        return scale_rgb(hsv_to_rgb(h, 1.0, 1.0), bri)
+    }
+    if s.effect == "strobe" {
+        let st_ph = t_sec * sp * 2.0
+        let on = (st_ph - st_ph.floor()) < 0.5
+        return scale_rgb(base, if on { bri } else { 0.08 })
+    }
+    if s.effect == "thermal" {
+        let peak = if s.disp_cpu > s.disp_gpu { s.disp_cpu } else { s.disp_gpu }
+        let k = clamp_f32((peak - 35.0) / 55.0, 0.0, 1.0)
+        let tc = RgbColor {
+            r: clamp_f32(95.0 + 160.0 * k, 0.0, 255.0).to_u8()
+            g: clamp_f32(6.0 + 95.0 * k * k, 0.0, 255.0).to_u8()
+            b: clamp_f32(12.0 + 42.0 * k * k, 0.0, 255.0).to_u8()
+        }
+        let th_w = 0.78 + 0.22 * std.f32.sin(2.0 * std.f32.PI * ph * 2.0)
+        return scale_rgb(tc, bri * th_w)
+    }
+    scale_rgb(base, bri)
+}
+
+fn fill_rect_canvas(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, ink: ui.Color) {
+    let p00 = ui.canvas.Pt { x, y }
+    let p10 = ui.canvas.Pt { x: x + w, y }
+    let p11 = ui.canvas.Pt { x: x + w, y: y + h }
+    let p01 = ui.canvas.Pt { x, y: y + h }
+    c.tri_solid(p00, p10, p11, ink, 0u32)
+    c.tri_solid(p00, p11, p01, ink, 0u32)
+}
+
+// ---------- UI Drawing ----------
+
+struct GaugeSpec {
+    key: str
+    label: str
+    val_text: str
+    sub: str
+    ratio: f32
+    phase: f32 = -1.0
+    clock: f32 = 0.0
+}
+
+fn draw_panel<B>(mut v: ui.View<Msg>, key: str, title: str, right_hint: str, body: |mut ui.View<Msg>| -> B) {
+    let card_st = v.style(
+        ui.Style.plain()
+            .with_bg(ui.Color.srgb(15u8, 25u8, 30u8, 0.95))
+            .with_border(1.0, ui.Color.srgb(64u8, 116u8, 122u8, 0.52))
+            .with_radius(14.0)
+    )
+    let hdr_st = v.style(
+        ui.Style.plain()
+            .with_color(ui.Color.srgb(108u8, 229u8, 193u8, 1.0))
+            .with_font(ui.Font { size_pt: 11.5, letter_spacing: 1.8 })
+    )
+    let hint_st = v.style(
+        ui.Style.plain()
+            .with_color(ui.Color.srgb(148u8, 178u8, 188u8, 0.9))
+            .with_font(ui.Font { size_pt: 11.0 })
+    )
+    v.col(key, ui.Box.col(10.0).with_pad_all(14.0).with_style(card_st)) { mut v =>
+        v.row("${key}_hrow", ui.Box.row(8.0).with_align(.Center).with_justify(.SpaceBetween)) { mut v =>
+            v.text("${key}_hdr", title, hdr_st)
+            if !right_hint.is_empty() {
+                v.text("${key}_hnt", right_hint, hint_st)
+            }
+        }
+        let _ = body(mut v)
+    }
+}
+
+fn draw_gauge(mut v: ui.View<Msg>, g: GaugeSpec) {
+    let lvl = clamp_f32(g.ratio, 0.0, 1.0)
+    let spin = g.phase
+    let box_st = v.style(
+        ui.Style.plain()
+            .with_bg(ui.Color.srgb(12u8, 21u8, 26u8, 0.94))
+            .with_border(1.0, ui.Color.srgb(64u8, 116u8, 122u8, 0.45))
+            .with_radius(12.0)
+    )
+    let lbl_st = v.style(ui.Style.plain().with_color(ui.Color.srgb(148u8, 178u8, 188u8, 1.0)).with_font(ui.Font { size_pt: 11.0, letter_spacing: 1.3 }))
+    let big_st = v.style(ui.Style.plain().with_color(ui.Color.srgb(223u8, 237u8, 240u8, 1.0)).with_font(ui.Font { size_pt: 19.0, tabular_digits: true }))
+    let sub_st = v.style(ui.Style.plain().with_color(ui.Color.srgb(148u8, 178u8, 188u8, 1.0)).with_font(ui.Font { size_pt: 11.0, tabular_digits: true }))
+
+    v.col(g.key, ui.Box.col(6.0).with_pad_all(12.0).with_align(.Center).with_style(box_st)) { mut v =>
+        v.text("${g.key}_l", g.label, lbl_st)
+        v.canvas("${g.key}_ring", ui.Size { w: 100.0, h: 100.0 }) { mut c, _tm =>
+            let cx: f32 = 50.0
+            let cy: f32 = 50.0
+            let t_sec = g.clock
+            let pulse = 0.5 + 0.5 * std.f32.sin(t_sec * 3.2)
+            c.arc(
+                ui.canvas.Pt { x: cx, y: cy },
+                39.0,
+                0.0,
+                2.0 * std.f32.PI,
+                ui.canvas.StrokeStyle { width: 8.5, ink: ui.Color.srgb(34u8, 61u8, 74u8, 0.88) }
+            )
+            let start = -0.5 * std.f32.PI
+            let sweep = 2.0 * std.f32.PI * (0.03 + 0.97 * lvl)
+            let glow_ink = if lvl > 0.78 {
+                ui.Color.srgb(108u8, 229u8, 193u8, 0.88 + 0.12 * pulse)
+            } else {
+                ui.Color.srgb(108u8, 229u8, 193u8, 0.88 + 0.12 * pulse)
+            }
+            // Soft outer halo + crisp rounded arc
+            c.arc(
+                ui.canvas.Pt { x: cx, y: cy },
+                39.0,
+                start,
+                start + sweep,
+                ui.canvas.StrokeStyle { width: 14.0, ink: glow_ink.with_alpha(0.20), caps: ui.CAP_ROUND }
+            )
+            c.arc(
+                ui.canvas.Pt { x: cx, y: cy },
+                39.0,
+                start,
+                start + sweep,
+                ui.canvas.StrokeStyle { width: 8.5, ink: glow_ink, caps: ui.CAP_ROUND }
+            )
+
+            // Spinning fan turbine blades for Fan 1 & Fan 2 gauges!
+            if spin >= 0.0 {
+                let base_ang = spin
+                let b: u64 = 0u64
+                while b < 6u64 {
+                    let ang = base_ang + (b.to_f32() / 6.0) * 2.0 * std.f32.PI
+                    let r_in: f32 = 6.0
+                    let r_out: f32 = 23.0
+                    let p0 = ui.canvas.Pt {
+                        x: cx + r_in * std.f32.cos(ang)
+                        y: cy + r_in * std.f32.sin(ang)
+                    }
+                    let p1 = ui.canvas.Pt {
+                        x: cx + r_out * std.f32.cos(ang + 0.28)
+                        y: cy + r_out * std.f32.sin(ang + 0.28)
+                    }
+                    c.line(
+                        p0,
+                        p1,
+                        ui.canvas.StrokeStyle {
+                            width: 3.2
+                            ink: ui.Color.srgb(108u8, 229u8, 193u8, 0.85)
+                            caps: ui.CAP_ROUND
+                        }
+                    )
+                    b = b + 1u64
+                }
+                c.arc(
+                    ui.canvas.Pt { x: cx, y: cy },
+                    4.5,
+                    0.0,
+                    2.0 * std.f32.PI,
+                    ui.canvas.StrokeStyle { width: 3.0, ink: ui.Color.srgb(148u8, 178u8, 188u8, 0.9) }
+                )
+            }
+        }
+        v.text("${g.key}_v", g.val_text, big_st)
+        v.text("${g.key}_s", g.sub, sub_st)
+    }
+}
+
+fn draw_header(s: AppState, inner_w: f32, mut v: ui.View<Msg>) {
+    let title = v.style(ui.Style.plain().with_color(ui.Color.srgb(231u8, 246u8, 241u8, 1.0)).with_font(ui.Font { size_pt: 21.0, letter_spacing: 1.6 }))
+    let detail = v.style(ui.Style.plain().with_color(ui.Color.srgb(154u8, 184u8, 192u8, 1.0)).with_font(ui.Font { size_pt: 11.0 }))
+    let w = inner_w - 12.0
+    let t = s.clock
+    let amplitude = clamp_f32(6.0 + s.disp_cpu * 0.092, 6.0, 13.0)
+    v.col("mast", ui.Box.col(4.0).with_pad_all(6.0)) { mut v =>
+        v.row("identity", ui.Box.row(12.0).with_align(.Center).with_justify(.SpaceBetween)) { mut v =>
+            v.text("brand", "Hemocore   /   Universal", title)
+            ui.kit.button(mut v, "motion", if s.motion { "Pause motion" } else { "Resume motion" }, ui.kit.ButtonStyle { size: .Sm }, .Dark, Msg.ToggleMotion)
+        }
+        v.text("machine", s.machine, detail)
+        v.canvas("flow", ui.Size { w: w, h: 60.0 }) { mut c, _tm =>
+            let band = 0u64
+            while band < 7u64 {
+                let f = band.to_f32() / 6.0
+                let ink = ui.Color.srgb(108u8, (238.0 - f * 70.0).to_u8(), (189.0 + f * 62.0).to_u8(), 0.72 - f * 0.36)
+                let j = 0u64
+                let prev = ui.canvas.Pt { x: 0.0, y: streamline(0.0, f, t, amplitude) }
+                while j < 35u64 {
+                    j = j + 1u64
+                    let x = j.to_f32() / 35.0
+                    let next = ui.canvas.Pt { x: x * w, y: streamline(x, f, t, amplitude) }
+                    c.line(prev, next, ui.canvas.StrokeStyle { width: 1.25, ink: ink, caps: ui.CAP_ROUND })
+                    prev = next
+                }
+                band = band + 1u64
+            }
+        }
+        v.text("mode", if s.online && s.rgb_available { "Connected   /   Fan and lighting controls" } else if s.online { "Connected   /   Lighting preview only" } else if linux_host() { "Monitoring   /   Changes stay in the editor" } else { "Preset editor   /   Local changes only" }, detail)
+    }
+}
+
+fn draw_vitals_tab(s: AppState, inner_w: f32, mut v: ui.View<Msg>) {
+    let cpu_i = s.disp_cpu.round().to_i64()
+    let gpu_txt = if s.gpu_temp <= 0.5 { "—" } else { "${s.disp_gpu.round().to_i64()} C" }
+    let f1_i = s.disp_f1.round().to_i64()
+    let f2_i = s.disp_f2.round().to_i64()
+    let rpm_note = if s.online { "Controller" } else { "Read only" }
+    let card_inner = clamp_f32(inner_w - 32.0, 360.0, 1700.0)
+    let seg_w = clamp_f32(card_inner, 360.0, 760.0)
+    let slider_w = clamp_f32((card_inner - 180.0) * 0.45, 150.0, 340.0)
+    let dim_st = v.style(ui.Style.plain().with_color(ui.Color.srgb(148u8, 178u8, 188u8, 1.0)).with_font(ui.Font { size_pt: 11.5, tabular_digits: true }))
+
+    let g1 = GaugeSpec { clock: s.clock, key: "g_cpu", label: "CPU CORE", val_text: if s.cpu_temp <= 0.0 { "—" } else { "${cpu_i} °C" }, sub: "Peak ${s.cpu_peak.round().to_i64()} C", ratio: s.disp_cpu / 100.0 }
+    let g2 = GaugeSpec { clock: s.clock, key: "g_gpu", label: "GPU", val_text: gpu_txt, sub: "Temperature", ratio: s.disp_gpu / 100.0 }
+    let g3 = GaugeSpec { clock: s.clock, key: "g_f1", label: "FAN 01", val_text: if s.fan1_rpm < 0 { "—" } else { "${f1_i} RPM" }, sub: rpm_note.clone(), ratio: s.disp_f1 / 6200.0, phase: s.phase1 }
+    let g4 = GaugeSpec { clock: s.clock, key: "g_f2", label: "FAN 02", val_text: if s.fan2_rpm < 0 { "—" } else { "${f2_i} RPM" }, sub: rpm_note, ratio: s.disp_f2 / 6200.0, phase: s.phase2 }
+
+    if linux_host() {
+        draw_panel(mut v, "c_vitals", "Sensors", "Live readings", |mut v| {
+            if inner_w >= 760.0 {
+                let cols4: [ui.GridTrack; 4] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]
+                v.grid("g_grid4", ui.Box { gap: 10.0 }, cols4) { mut v =>
+                    draw_gauge(mut v, g1)
+                    draw_gauge(mut v, g2)
+                    draw_gauge(mut v, g3)
+                    draw_gauge(mut v, g4)
+                }
+            } else {
+                let cols2: [ui.GridTrack; 2] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }]
+                v.grid("g_grid2", ui.Box { gap: 10.0 }, cols2) { mut v =>
+                    draw_gauge(mut v, g1)
+                    draw_gauge(mut v, g2)
+                    draw_gauge(mut v, g3)
+                    draw_gauge(mut v, g4)
+                }
+            }
+        })
+
+    }
+
+    // Interactive Drag-on-Canvas Fan Curve Editor!
+    let sel_ix = if s.active_curve_node < s.curve.len() { s.active_curve_node } else { 0u64 }
+    let sel_pt = if sel_ix < s.curve.len() { s.curve[sel_ix] } else { CurvePt {} }
+    let live_t = if s.disp_cpu > s.disp_gpu { s.disp_cpu } else { s.disp_gpu }
+    let live_target = interp_curve(s.curve, live_t)
+
+    draw_panel(
+        mut v,
+        "c_curve",
+        "Fan curve",
+        "Click & drag nodes directly on the graph  ·  Live ${live_t.round().to_i64()}C -> ${live_target.round().to_i64()}%",
+        |mut v| {
+            let curve_copy = s.curve.clone()
+            let act_ix = sel_ix
+            let cv_w = card_inner
+            let cv_h: f32 = 175.0
+
+            v.canvas("curve_canvas", ui.Size { w: cv_w, h: cv_h }) { mut c, _tm =>
+                let gx0 = cv_w * 0.03
+                let gx1 = cv_w * 0.97
+                let gy0 = cv_h * 0.08
+                let gy1 = cv_h * 0.92
+                let gw = gx1 - gx0
+                let gh = gy1 - gy0
+
+                fill_rect_canvas(mut c, gx0, gy0, gw, gh, ui.Color.srgb(12u8, 20u8, 25u8, 0.85))
+
+                let g: u64 = 0u64
+                while g <= 4u64 {
+                    let yy = gy0 + (g.to_f32() / 4.0) * gh
+                    c.line(
+                        ui.canvas.Pt { x: gx0, y: yy },
+                        ui.canvas.Pt { x: gx1, y: yy },
+                        ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.srgb(34u8, 61u8, 74u8, 0.40) }
+                    )
+                    g = g + 1u64
+                }
+                let gv: u64 = 0u64
+                while gv <= 6u64 {
+                    let xx = gx0 + (gv.to_f32() / 6.0) * gw
+                    c.line(
+                        ui.canvas.Pt { x: xx, y: gy0 },
+                        ui.canvas.Pt { x: xx, y: gy1 },
+                        ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.srgb(34u8, 61u8, 74u8, 0.32) }
+                    )
+                    gv = gv + 1u64
+                }
+
+                let k: u64 = 0u64
+                while k + 1u64 < curve_copy.len() {
+                    let p0 = curve_copy[k]
+                    let p1 = curve_copy[k + 1u64]
+                    let x0 = gx0 + ((p0.temp.to_f32() - 35.0) / 60.0) * gw
+                    let x1 = gx0 + ((p1.temp.to_f32() - 35.0) / 60.0) * gw
+                    let y0 = gy1 - (p0.pct.to_f32() / 100.0) * gh
+                    let y1 = gy1 - (p1.pct.to_f32() / 100.0) * gh
+                    let fill_ink = ui.Color.srgb(64u8, 116u8, 122u8, 0.24)
+                    c.tri_solid(ui.canvas.Pt { x: x0, y: gy1 }, ui.canvas.Pt { x: x0, y: y0 }, ui.canvas.Pt { x: x1, y: y1 }, fill_ink, 0u32)
+                    c.tri_solid(ui.canvas.Pt { x: x0, y: gy1 }, ui.canvas.Pt { x: x1, y: y1 }, ui.canvas.Pt { x: x1, y: gy1 }, fill_ink, 0u32)
+                    c.line(
+                        ui.canvas.Pt { x: x0, y: y0 },
+                        ui.canvas.Pt { x: x1, y: y1 },
+                        ui.canvas.StrokeStyle { width: 6.5, ink: ui.Color.srgb(108u8, 229u8, 193u8, 0.22), caps: ui.CAP_ROUND }
+                    )
+                    c.line(
+                        ui.canvas.Pt { x: x0, y: y0 },
+                        ui.canvas.Pt { x: x1, y: y1 },
+                        ui.canvas.StrokeStyle { width: 2.8, ink: ui.Color.srgb(108u8, 229u8, 193u8, 1.0), caps: ui.CAP_ROUND }
+                    )
+                    k = k + 1u64
+                }
+
+                // Live operating point crosshair & riding dot
+                let tx = gx0 + (clamp_f32(live_t - 35.0, 0.0, 60.0) / 60.0) * gw
+                let ty = gy1 - (clamp_f32(live_target, 0.0, 100.0) / 100.0) * gh
+                c.line(
+                    ui.canvas.Pt { x: tx, y: gy0 },
+                    ui.canvas.Pt { x: tx, y: gy1 },
+                    ui.canvas.StrokeStyle { width: 1.4, ink: ui.Color.srgb(223u8, 237u8, 240u8, 0.55) }
+                )
+                c.arc(
+                    ui.canvas.Pt { x: tx, y: ty },
+                    6.0,
+                    0.0,
+                    2.0 * std.f32.PI,
+                    ui.canvas.StrokeStyle { width: 3.0, ink: ui.Color.srgb(223u8, 237u8, 240u8, 0.95) }
+                )
+
+                // Draggable control nodes
+                let ni: u64 = 0u64
+                while ni < curve_copy.len() {
+                    let pt = curve_copy[ni]
+                    let nx = gx0 + ((pt.temp.to_f32() - 35.0) / 60.0) * gw
+                    let ny = gy1 - (pt.pct.to_f32() / 100.0) * gh
+                    let is_sel = ni == act_ix
+                    if is_sel {
+                        c.arc(
+                            ui.canvas.Pt { x: nx, y: ny },
+                            10.0,
+                            0.0,
+                            2.0 * std.f32.PI,
+                            ui.canvas.StrokeStyle { width: 2.5, ink: ui.Color.srgb(108u8, 229u8, 193u8, 0.75) }
+                        )
+                    }
+                    c.arc(
+                        ui.canvas.Pt { x: nx, y: ny },
+                        5.2,
+                        0.0,
+                        2.0 * std.f32.PI,
+                        ui.canvas.StrokeStyle {
+                            width: if is_sel { 3.5 } else { 2.4 }
+                            ink: if is_sel { ui.Color.srgb(255u8, 255u8, 255u8, 1.0) } else { ui.Color.srgb(223u8, 237u8, 240u8, 0.95) }
+                        }
+                    )
+                    ni = ni + 1u64
+                }
+            }
+            v.on_drag(|ev| .Some(Msg.CurveDrag { kind: ev.kind, rx: ev.ratio_x(), ry: ev.ratio_y() }))
+
+            v.row("curve_toolbar", ui.Box.row(10.0).with_align(.Center).with_justify(.SpaceBetween)) { mut v =>
+                v.row("curve_node_ctl", ui.Box.row(8.0).with_w(.Hug).with_align(.Center)) { mut v =>
+                    v.text("sel_node_txt", "Selected Node ${sel_ix + 1u64}: ${sel_pt.temp} C -> ${sel_pt.pct}%", dim_st)
+                    ui.kit.button(mut v, "cn_m5", "-5%", ui.kit.ButtonStyle { size: .Sm }, .Dark, Msg.NudgeCurveNode { delta: -5 })
+                    ui.kit.button(mut v, "cn_p5", "+5%", ui.kit.ButtonStyle { size: .Sm }, .Dark, Msg.NudgeCurveNode { delta: 5 })
+                }
+                v.row("curve_presets_row", ui.Box.row(8.0).with_w(.Hug)) { mut v =>
+                    ui.kit.button(mut v, "cp_quiet", "Silent", ui.kit.ButtonStyle { size: .Sm }, .Dark, Msg.CurvePreset { kind: 0u64 })
+                    ui.kit.button(mut v, "cp_bal", "Balanced", ui.kit.ButtonStyle { size: .Sm }, .Dark, Msg.CurvePreset { kind: 1u64 })
+                    ui.kit.button(mut v, "cp_lin", "Linear", ui.kit.ButtonStyle { size: .Sm }, .Dark, Msg.CurvePreset { kind: 2u64 })
+                    ui.kit.button(mut v, "cp_agg", "High airflow", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.CurvePreset { kind: 3u64 })
+                }
+            }
+        }
+    )
+
+    draw_panel(mut v, "c_fan_ctl", "Cooling policy", if s.online { "Linux hardware controls" } else { "Local preview" }, |mut v| {
+        ui.kit.segments(
+            mut v,
+            "seg_fan_mode",
+            ["Auto (BIOS)", "Manual PWM", "Maximum", "Custom curve"],
+            mode_to_idx(s.fan_mode),
+            seg_w,
+            .Dark,
+            |ix| Msg.SetFanMode { idx: ix }
+        )
+        v.row("fan_sliders", ui.Box.row(18.0).with_align(.Center)) { mut v =>
+            ui.kit.slider(
+                mut v,
+                "sl_fan1",
+                "Fan 1 (${s.fan1_pct}%)",
+                s.fan1_pct.to_f32(),
+                ui.kit.SliderSpec { min: 0.0, max: 100.0, step: 1.0, width: slider_w },
+                .Dark,
+                |val| Msg.SetFan1 { val }
+            )
+            ui.kit.slider(
+                mut v,
+                "sl_fan2",
+                "Fan 2 (${s.fan2_pct}%)",
+                s.fan2_pct.to_f32(),
+                ui.kit.SliderSpec { min: 0.0, max: 100.0, step: 1.0, width: slider_w },
+                .Dark,
+                |val| Msg.SetFan2 { val }
+            )
+            ui.kit.switch_compact(mut v, "sw_link", "Link", s.link_fans, Msg.ToggleLinkFans, .Dark)
+        }
+        v.row("fan_quick_steps", ui.Box.row(8.0).with_align(.Center).with_justify(.SpaceBetween)) { mut v =>
+            v.row("fqs_left", ui.Box.row(6.0).with_w(.Hug)) { mut v =>
+                ui.kit.button(mut v, "fq_25", "25%", ui.kit.ButtonStyle { size: .Sm }, .Dark, Msg.QuickFanPct { pct: 25 })
+                ui.kit.button(mut v, "fq_50", "50%", ui.kit.ButtonStyle { size: .Sm }, .Dark, Msg.QuickFanPct { pct: 50 })
+                ui.kit.button(mut v, "fq_75", "75%", ui.kit.ButtonStyle { size: .Sm }, .Dark, Msg.QuickFanPct { pct: 75 })
+                ui.kit.button(mut v, "fq_100", "100%", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.QuickFanPct { pct: 100 })
+            }
+            ui.kit.segments(
+                mut v,
+                "seg_profile",
+                ["Quiet", "Balanced", "Performance"],
+                profile_to_idx(s.profile),
+                clamp_f32(card_inner * 0.46, 260.0, 420.0),
+                .Dark,
+                |ix| Msg.SetProfile { idx: ix }
+            )
+        }
+    })
+
+    if !linux_host() { return }
+    // Live Scrolling Thermal & Fan History Chart
+    draw_panel(
+        mut v,
+        "c_hist",
+        "Recent activity",
+        "CPU  /  GPU  /  Relative fan speed",
+        |mut v| {
+            let hist_copy = s.history.clone()
+            let hw = card_inner
+            let hh: f32 = 112.0
+            v.canvas("hist_canvas", ui.Size { w: hw, h: hh }) { mut c, _tm =>
+                fill_rect_canvas(mut c, 0.0, 0.0, hw, hh, ui.Color.srgb(12u8, 20u8, 25u8, 0.85))
+                let gl: u64 = 1u64
+                while gl <= 3u64 {
+                    let yy = (gl.to_f32() / 4.0) * hh
+                    c.line(
+                        ui.canvas.Pt { x: 0.0, y: yy },
+                        ui.canvas.Pt { x: hw, y: yy },
+                        ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.srgb(34u8, 61u8, 74u8, 0.35) }
+                    )
+                    gl = gl + 1u64
+                }
+                if hist_copy.len() >= 2u64 {
+                    let denom = (hist_copy.len() - 1u64).to_f32()
+                    let hi: u64 = 0u64
+                    while hi + 1u64 < hist_copy.len() {
+                        let a = hist_copy[hi]
+                        let b = hist_copy[hi + 1u64]
+                        let x0 = (hi.to_f32() / denom) * hw
+                        let x1 = ((hi + 1u64).to_f32() / denom) * hw
+
+                        let f_y0 = hh - clamp_f32(a.fan_pct / 100.0, 0.02, 0.98) * hh
+                        let f_y1 = hh - clamp_f32(b.fan_pct / 100.0, 0.02, 0.98) * hh
+                        c.line(
+                            ui.canvas.Pt { x: x0, y: f_y0 },
+                            ui.canvas.Pt { x: x1, y: f_y1 },
+                            ui.canvas.StrokeStyle { width: 1.8, ink: ui.Color.srgb(190u8, 60u8, 220u8, 0.72), caps: ui.CAP_ROUND }
+                        )
+
+                        if a.gpu > 0.5 && b.gpu > 0.5 {
+                            let g_y0 = hh - clamp_f32(a.gpu / 100.0, 0.02, 0.98) * hh
+                            let g_y1 = hh - clamp_f32(b.gpu / 100.0, 0.02, 0.98) * hh
+                            c.line(
+                                ui.canvas.Pt { x: x0, y: g_y0 },
+                                ui.canvas.Pt { x: x1, y: g_y1 },
+                                ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.srgb(148u8, 178u8, 188u8, 0.88), caps: ui.CAP_ROUND }
+                            )
+                        }
+
+                        let c_y0 = hh - clamp_f32(a.cpu / 100.0, 0.02, 0.98) * hh
+                        let c_y1 = hh - clamp_f32(b.cpu / 100.0, 0.02, 0.98) * hh
+                        c.line(
+                            ui.canvas.Pt { x: x0, y: c_y0 },
+                            ui.canvas.Pt { x: x1, y: c_y1 },
+                            ui.canvas.StrokeStyle { width: 2.4, ink: ui.Color.srgb(108u8, 229u8, 193u8, 0.98), caps: ui.CAP_ROUND }
+                        )
+                        hi = hi + 1u64
+                    }
+                }
+            }
+            v.row("hist_foot", ui.Box.row(10.0).with_align(.Center).with_justify(.SpaceBetween)) { mut v =>
+                v.text("hist_cnt", "Samples: ${s.history.len()}/64  ·  Peak CPU: ${s.cpu_peak.round().to_i64()} C", dim_st)
+                ui.kit.button(mut v, "btn_clr_hist", "Reset History", ui.kit.ButtonStyle { size: .Sm }, .Dark, Msg.ClearHistory)
+            }
+        }
+    )
+}
+
+fn draw_rgb_tab(s: AppState, inner_w: f32, mut v: ui.View<Msg>) {
+    let t_sec = s.clock
+    let card_inner = clamp_f32(inner_w - 32.0, 360.0, 1700.0)
+    let sel_z = s.selected_zone
+    let paint_all = s.paint_all_zones
+    let target_label = if paint_all { "ALL 4 ZONES" } else { "ZONE ${sel_z + 1u64}" }
+
+    // Four-zone lighting preview.
+    draw_panel(
+        mut v,
+        "c_kbd_viz",
+        "Keyboard preview",
+        "Click or drag across keyboard to pick zone  ·  Editing: ${target_label}",
+        |mut v| {
+            let kw = card_inner
+            let kh: f32 = 164.0
+            let zc0 = preview_zone_rgb(s, 0u64, t_sec)
+            let zc1 = preview_zone_rgb(s, 1u64, t_sec)
+            let zc2 = preview_zone_rgb(s, 2u64, t_sec)
+            let zc3 = preview_zone_rgb(s, 3u64, t_sec)
+            let zone_cols = [zc0, zc1, zc2, zc3]
+
+            v.canvas("kbd_canvas", ui.Size { w: kw, h: kh }) { mut c, _tm =>
+                fill_rect_canvas(mut c, 0.0, 0.0, kw, kh, ui.Color.srgb(11u8, 19u8, 24u8, 0.96))
+                let pad: f32 = 10.0
+                let zw = (kw - pad * 2.0) / 4.0
+                let rows: u64 = 5u64
+                let cols_per_z: u64 = 4u64
+                let gap: f32 = 4.0
+                let key_h = (kh - pad * 2.0 - gap * 4.0) / 5.0
+                let key_w = (zw - gap * 4.0) / 4.0
+
+                let z: u64 = 0u64
+                while z < 4u64 {
+                    let zx = pad + z.to_f32() * zw
+                    let zcol = zone_cols[z]
+                    let aura = ui.Color.srgb(zcol.r, zcol.g, zcol.b, 0.24)
+                    fill_rect_canvas(mut c, zx + 1.0, pad - 2.0, zw - 2.0, kh - pad * 2.0 + 4.0, aura)
+
+                    let r: u64 = 0u64
+                    while r < rows {
+                        let cl: u64 = 0u64
+                        while cl < cols_per_z {
+
+                            let kx = zx + gap * 0.5 + cl.to_f32() * (key_w + gap)
+                            let ky = pad + r.to_f32() * (key_h + gap)
+                            let is_wasd = z == 0u64 && ((r == 1u64 && cl == 1u64) || (r == 2u64 && cl <= 2u64))
+                            let cap_fill = if is_wasd {
+                                ui.Color.srgb(zcol.r, zcol.g, zcol.b, 0.58)
+                            } else {
+                                ui.Color.srgb(14u8, 24u8, 29u8, 0.90)
+                            }
+                            c.line(ui.canvas.Pt { x: kx, y: ky + key_h * 0.5 }, ui.canvas.Pt { x: kx + key_w, y: ky + key_h * 0.5 }, ui.canvas.StrokeStyle { width: key_h, ink: cap_fill })
+                            let rim = ui.Color.srgb(zcol.r, zcol.g, zcol.b, 0.95)
+                            let p0 = ui.canvas.Pt { x: kx, y: ky + key_h }
+                            let p1 = ui.canvas.Pt { x: kx + key_w, y: ky + key_h }
+                            c.line(p0, p1, ui.canvas.StrokeStyle { width: 2.4, ink: rim })
+                            cl = cl + 1u64
+                        }
+                        r = r + 1u64
+                    }
+
+                    // Active zone selection frame
+                    if paint_all || z == sel_z {
+                        let bx0 = zx + 1.5
+                        let bx1 = zx + zw - 1.5
+                        let by0: f32 = 4.0
+                        let by1 = kh - 4.0
+                        let hi_st = ui.canvas.StrokeStyle { width: 2.2, ink: ui.Color.srgb(223u8, 237u8, 240u8, 0.95) }
+                        c.line(ui.canvas.Pt { x: bx0, y: by0 }, ui.canvas.Pt { x: bx1, y: by0 }, hi_st)
+                        c.line(ui.canvas.Pt { x: bx1, y: by0 }, ui.canvas.Pt { x: bx1, y: by1 }, hi_st)
+                        c.line(ui.canvas.Pt { x: bx1, y: by1 }, ui.canvas.Pt { x: bx0, y: by1 }, hi_st)
+                        c.line(ui.canvas.Pt { x: bx0, y: by1 }, ui.canvas.Pt { x: bx0, y: by0 }, hi_st)
+                    }
+                    z = z + 1u64
+                }
+            }
+            v.on_drag(|ev| .Some(Msg.KeyboardDrag { rx: ev.ratio_x() }))
+
+            v.row("zone_bar_ctl", ui.Box.row(10.0).with_align(.Center).with_justify(.SpaceBetween)) { mut v =>
+                ui.kit.segments(
+                    mut v,
+                    "seg_zone_pick",
+                    [
+                        "Z1 #${rgb_to_hex(s.zones[0u64])}"
+                        "Z2 #${rgb_to_hex(s.zones[1u64])}"
+                        "Z3 #${rgb_to_hex(s.zones[2u64])}"
+                        "Z4 #${rgb_to_hex(s.zones[3u64])}"
+                    ],
+                    s.selected_zone,
+                    clamp_f32(card_inner * 0.56, 320.0, 540.0),
+                    .Dark,
+                    |ix| Msg.SelectZone { idx: ix }
+                )
+                v.row("zone_ops", ui.Box.row(6.0).with_w(.Hug).with_align(.Center)) { mut v =>
+                    ui.kit.switch_compact(mut v, "sw_paint_all", "Paint All 4", s.paint_all_zones, Msg.TogglePaintAllZones, .Dark)
+                    ui.kit.button(mut v, "z_sh_l", "< Shift", ui.kit.ButtonStyle { size: .Sm }, .Dark, Msg.ShiftZonesLeft)
+                    ui.kit.button(mut v, "z_sh_r", "Shift >", ui.kit.ButtonStyle { size: .Sm }, .Dark, Msg.ShiftZonesRight)
+                    ui.kit.button(mut v, "z_mir", "Mirror", ui.kit.ButtonStyle { size: .Sm }, .Dark, Msg.MirrorZones)
+                    ui.kit.button(mut v, "z_sync", "Sync All", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.SyncAllZones)
+                }
+            }
+        }
+    )
+
+    // Interactive 2D Saturation/Value Color Pad + Hue Bar + Hex Input + R/G/B Sliders!
+    let sel = if s.selected_zone < s.zones.len() { s.zones[s.selected_zone] } else { RgbColor {} }
+    draw_panel(
+        mut v,
+        "c_color_studio",
+        "Color studio (${target_label} · #${rgb_to_hex(sel)})",
+        "Drag directly on the 2D color field & rainbow hue bar",
+        |mut v| {
+            let pad_w = clamp_f32(card_inner * 0.44, 240.0, 420.0)
+            let pad_h: f32 = 132.0
+            let cur_h = s.hue
+            let cur_s = s.sat
+            let cur_v = s.val_v
+
+            v.row("studio_split", ui.Box.row(18.0).with_align(.Center)) { mut v =>
+                v.col("hsv_col", ui.Box.col(8.0).with_w(.Hug)) { mut v =>
+                    // 2D Saturation x Value Color Pad (GPU gradient triangles!)
+                    let pure = hsv_to_rgb(cur_h, 1.0, 1.0)
+                    let pure_c = ui.Color.srgb(pure.r, pure.g, pure.b, 1.0)
+                    let white_c = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+                    let black_c = ui.Color.srgb(0u8, 0u8, 0u8, 1.0)
+
+                    v.canvas("sv_pad", ui.Size { w: pad_w, h: pad_h }) { mut c, _tm =>
+                        // Render 8x6 bilinear HSV mesh so S x V interpolation is rich and exact
+                        let cols_n: u64 = 8u64
+                        let rows_n: u64 = 6u64
+                        let ri: u64 = 0u64
+                        while ri < rows_n {
+                            let v0 = 1.0 - (ri.to_f32() / rows_n.to_f32())
+                            let v1 = 1.0 - ((ri + 1u64).to_f32() / rows_n.to_f32())
+                            let y0 = (ri.to_f32() / rows_n.to_f32()) * pad_h
+                            let y1 = ((ri + 1u64).to_f32() / rows_n.to_f32()) * pad_h
+                            let ci: u64 = 0u64
+                            while ci < cols_n {
+                                let s0 = ci.to_f32() / cols_n.to_f32()
+                                let s1 = (ci + 1u64).to_f32() / cols_n.to_f32()
+                                let x0 = s0 * pad_w
+                                let x1 = s1 * pad_w
+                                let c00_r = hsv_to_rgb(cur_h, s0, v0)
+                                let c10_r = hsv_to_rgb(cur_h, s1, v0)
+                                let c11_r = hsv_to_rgb(cur_h, s1, v1)
+                                let c01_r = hsv_to_rgb(cur_h, s0, v1)
+                                let c00 = ui.Color.srgb(c00_r.r, c00_r.g, c00_r.b, 1.0)
+                                let c10 = ui.Color.srgb(c10_r.r, c10_r.g, c10_r.b, 1.0)
+                                let c11 = ui.Color.srgb(c11_r.r, c11_r.g, c11_r.b, 1.0)
+                                let c01 = ui.Color.srgb(c01_r.r, c01_r.g, c01_r.b, 1.0)
+                                let p00 = ui.canvas.Pt { x: x0, y: y0 }
+                                let p10 = ui.canvas.Pt { x: x1, y: y0 }
+                                let p11 = ui.canvas.Pt { x: x1, y: y1 }
+                                let p01 = ui.canvas.Pt { x: x0, y: y1 }
+                                c.tri(p00, p10, p11, c00, c10, c11, 0u32)
+                                c.tri(p00, p11, p01, c00, c11, c01, 0u32)
+                                ci = ci + 1u64
+                            }
+                            ri = ri + 1u64
+                        }
+                        let _ = pure_c
+                        let _ = white_c
+                        let _ = black_c
+                        let cx = clamp_f32(cur_s, 0.0, 1.0) * pad_w
+                        let cy = (1.0 - clamp_f32(cur_v, 0.0, 1.0)) * pad_h
+                        c.arc(ui.canvas.Pt { x: cx, y: cy }, 7.0, 0.0, 2.0 * std.f32.PI, ui.canvas.StrokeStyle { width: 2.5, ink: ui.Color.srgb(0u8, 0u8, 0u8, 0.85) })
+                        c.arc(ui.canvas.Pt { x: cx, y: cy }, 5.5, 0.0, 2.0 * std.f32.PI, ui.canvas.StrokeStyle { width: 2.2, ink: ui.Color.srgb(255u8, 255u8, 255u8, 1.0) })
+                    }
+                    v.on_drag(|ev| .Some(Msg.SvDrag { rx: ev.ratio_x(), ry: ev.ratio_y() }))
+
+                    // Draggable 360-degree Rainbow Hue Bar
+                    let hue_h: f32 = 22.0
+                    v.canvas("hue_bar", ui.Size { w: pad_w, h: hue_h }) { mut c, _tm =>
+                        let segs: u64 = 18u64
+                        let si: u64 = 0u64
+                        while si < segs {
+                            let h0 = si.to_f32() / segs.to_f32()
+                            let h1 = (si + 1u64).to_f32() / segs.to_f32()
+                            let x0 = h0 * pad_w
+                            let x1 = h1 * pad_w
+                            let r0 = hsv_to_rgb(h0, 1.0, 1.0)
+                            let r1 = hsv_to_rgb(h1, 1.0, 1.0)
+                            let col0 = ui.Color.srgb(r0.r, r0.g, r0.b, 1.0)
+                            let col1 = ui.Color.srgb(r1.r, r1.g, r1.b, 1.0)
+                            let p00 = ui.canvas.Pt { x: x0, y: 0.0 }
+                            let p10 = ui.canvas.Pt { x: x1, y: 0.0 }
+                            let p11 = ui.canvas.Pt { x: x1, y: hue_h }
+                            let p01 = ui.canvas.Pt { x: x0, y: hue_h }
+                            c.tri(p00, p10, p11, col0, col1, col1, 0u32)
+                            c.tri(p00, p11, p01, col0, col1, col0, 0u32)
+                            si = si + 1u64
+                        }
+                        let hx = clamp_f32(cur_h, 0.0, 1.0) * pad_w
+                        c.line(
+                            ui.canvas.Pt { x: hx, y: 0.0 },
+                            ui.canvas.Pt { x: hx, y: hue_h },
+                            ui.canvas.StrokeStyle { width: 3.5, ink: ui.Color.srgb(255u8, 255u8, 255u8, 1.0) }
+                        )
+                    }
+                    v.on_drag(|ev| .Some(Msg.HueDrag { rx: ev.ratio_x() }))
+                }
+
+                // Right column: Swatch + Hex input + R/G/B precision sliders
+                let rgb_sl_w = clamp_f32(card_inner - pad_w - 60.0, 170.0, 380.0)
+                v.col("rgb_sliders_col", ui.Box.col(8.0)) { mut v =>
+                    v.row("hex_row", ui.Box.row(10.0).with_align(.Center)) { mut v =>
+                        let sw_st = v.style(
+                            ui.Style.plain()
+                                .with_bg(ui.Color.srgb(sel.r, sel.g, sel.b, 1.0))
+                                .with_border(1.5, ui.Color.srgb(223u8, 237u8, 240u8, 0.85))
+                                .with_radius(8.0)
+                        )
+                        v.rect("live_swatch", ui.Box.fixed(36.0, 34.0).with_style(sw_st))
+                        v.field(
+                            "fld_hex",
+                            "Hex (#RRGGBB)",
+                            s.hex_input,
+                            ui.FieldSpec { w: .Fixed { pt: 150.0 } },
+                            |move txt| Msg.HexInputChanged { text: move txt }
+                        )
+                    }
+                    ui.kit.slider(
+                        mut v,
+                        "sl_r",
+                        "Red (${sel.r})",
+                        sel.r.to_f32(),
+                        ui.kit.SliderSpec { min: 0.0, max: 255.0, step: 1.0, width: rgb_sl_w },
+                        .Dark,
+                        |val| Msg.SetZoneR { val }
+                    )
+                    ui.kit.slider(
+                        mut v,
+                        "sl_g",
+                        "Green (${sel.g})",
+                        sel.g.to_f32(),
+                        ui.kit.SliderSpec { min: 0.0, max: 255.0, step: 1.0, width: rgb_sl_w },
+                        .Dark,
+                        |val| Msg.SetZoneG { val }
+                    )
+                    ui.kit.slider(
+                        mut v,
+                        "sl_b",
+                        "Blue (${sel.b})",
+                        sel.b.to_f32(),
+                        ui.kit.SliderSpec { min: 0.0, max: 255.0, step: 1.0, width: rgb_sl_w },
+                        .Dark,
+                        |val| Msg.SetZoneB { val }
+                    )
+                }
+            }
+        }
+    )
+
+    let fx_sl_w = clamp_f32((card_inner - 230.0) * 0.46, 150.0, 320.0)
+    draw_panel(mut v, "c_rgb_fx", "Effects and palettes", if s.online && s.rgb_available { "4-zone keyboard" } else { "Local preview" }, |mut v| {
+        v.row("rgb_top_row", ui.Box.row(18.0).with_align(.Center)) { mut v =>
+            ui.kit.switch_compact(mut v, "sw_rgb_on", "Backlight", s.rgb_on, Msg.ToggleRgb, .Dark)
+            ui.kit.slider(
+                mut v,
+                "sl_bri",
+                "Brightness (${s.brightness}%)",
+                s.brightness.to_f32(),
+                ui.kit.SliderSpec { min: 0.0, max: 100.0, step: 1.0, width: fx_sl_w },
+                .Dark,
+                |val| Msg.SetBrightness { val }
+            )
+            ui.kit.slider(
+                mut v,
+                "sl_spd",
+                "Speed (${s.speed}/10)",
+                s.speed.to_f32(),
+                ui.kit.SliderSpec { min: 1.0, max: 10.0, step: 1.0, width: fx_sl_w },
+                .Dark,
+                |val| Msg.SetSpeed { val }
+            )
+        }
+        ui.kit.segments(
+            mut v,
+            "seg_effect",
+            ["Static", "Pulse", "Wave", "Thermal", "Spectrum", "Strobe"],
+            effect_to_idx(s.effect),
+            clamp_f32(card_inner, 360.0, 860.0),
+            .Dark,
+            |ix| Msg.SetEffect { idx: ix }
+        )
+        v.row("pal_row_1", ui.Box.row(8.0)) { mut v =>
+            ui.kit.button(mut v, "pal_0", "Crimson", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.ApplyPalette { idx: 0u64 })
+            ui.kit.button(mut v, "pal_1", "Venous Abyss", ui.kit.ButtonStyle { size: .Sm }, .Dark, Msg.ApplyPalette { idx: 1u64 })
+            ui.kit.button(mut v, "pal_2", "Crimson Fade", ui.kit.ButtonStyle { size: .Sm }, .Dark, Msg.ApplyPalette { idx: 2u64 })
+            ui.kit.button(mut v, "pal_3", "Molten Ember", ui.kit.ButtonStyle { size: .Sm }, .Dark, Msg.ApplyPalette { idx: 3u64 })
+        }
+        v.row("pal_row_2", ui.Box.row(8.0)) { mut v =>
+            ui.kit.button(mut v, "pal_4", "Carbon", ui.kit.ButtonStyle { size: .Sm }, .Dark, Msg.ApplyPalette { idx: 4u64 })
+            ui.kit.button(mut v, "pal_5", "Vampiric Violet", ui.kit.ButtonStyle { size: .Sm }, .Dark, Msg.ApplyPalette { idx: 5u64 })
+            ui.kit.button(mut v, "pal_6", "Glacier", ui.kit.ButtonStyle { size: .Sm }, .Dark, Msg.ApplyPalette { idx: 6u64 })
+            ui.kit.button(mut v, "pal_7", "Cyber Spectrum", ui.kit.ButtonStyle { size: .Sm }, .Dark, Msg.ApplyPalette { idx: 7u64 })
+        }
+    })
+}
+
+fn draw_presets_tab(s: AppState, _inner_w: f32, mut v: ui.View<Msg>) {
+    let txt_st = v.style(ui.Style.plain().with_color(ui.Color.srgb(223u8, 237u8, 240u8, 1.0)).with_font(ui.Font { size_pt: 13.0 }))
+    let dim_st = v.style(ui.Style.plain().with_color(ui.Color.srgb(148u8, 178u8, 188u8, 1.0)).with_font(ui.Font { size_pt: 11.0 }))
+    let row_st = v.style(
+        ui.Style.plain()
+            .with_bg(ui.Color.srgb(13u8, 21u8, 26u8, 0.88))
+            .with_border(1.0, ui.Color.srgb(64u8, 116u8, 122u8, 0.42))
+            .with_radius(10.0)
+    )
+
+    draw_panel(mut v, "c_builtins", "Factory presets", "Cooling and lighting", |mut v| {
+        let i: u64 = 0u64
+        while i < s.builtins.len() {
+            let p = s.builtins[i].clone()
+            let ix = i
+            v.row("bi_${ix}", ui.Box.row(12.0).with_pad_xy(12.0, 10.0).with_align(.Center).with_justify(.SpaceBetween).with_style(row_st)) { mut v =>
+                v.col("bi_info_${ix}", ui.Box.col(2.0).with_w(.Hug)) { mut v =>
+                    v.text("bi_nm_${ix}", p.name, txt_st)
+                    v.text("bi_desc_${ix}", "ACPI: ${p.profile}  ·  Fan: ${p.fan_mode}  ·  RGB: ${p.effect} (${p.brightness}%)", dim_st)
+                }
+                ui.kit.button(mut v, "bi_ap_${ix}", if s.online { "Apply" } else { "Load" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.ApplyBuiltin { idx: ix })
+            }
+            i = i + 1u64
+        }
+    })
+
+    draw_panel(mut v, "c_custom_presets", "My presets", "presets.json", |mut v| {
+        v.row("save_row", ui.Box.row(12.0).with_align(.Center)) { mut v =>
+            v.field(
+                "fld_preset_name",
+                "New preset name...",
+                s.preset_input,
+                ui.FieldSpec { w: .Fixed { pt: 320.0 } },
+                |move txt| Msg.PresetNameChanged { text: move txt }
+            )
+            ui.kit.button(
+                mut v,
+                "btn_save_preset",
+                "Save preset",
+                ui.kit.ButtonStyle { kind: .Secondary, size: .Md },
+                .Dark,
+                Msg.SavePreset
+            )
+        }
+
+        if s.user_presets.is_empty() {
+            v.text("no_user_p", "No custom presets saved yet. Tune your fan curve and keyboard colors, enter a name, and click Save.", dim_st)
+        } else {
+            let u: u64 = 0u64
+            while u < s.user_presets.len() {
+                let up = s.user_presets[u].clone()
+                let u_ix = u
+                v.row("up_${u_ix}", ui.Box.row(12.0).with_pad_xy(12.0, 10.0).with_align(.Center).with_justify(.SpaceBetween).with_style(row_st)) { mut v =>
+                    v.col("up_info_${u_ix}", ui.Box.col(2.0).with_w(.Hug)) { mut v =>
+                        v.text("up_nm_${u_ix}", up.name, txt_st)
+                        v.text("up_desc_${u_ix}", "ACPI: ${up.profile}  ·  Fan: ${up.fan_mode}  ·  RGB: ${up.effect} (${up.brightness}%)", dim_st)
+                    }
+                    v.row("up_btns_${u_ix}", ui.Box.row(8.0).with_w(.Hug)) { mut v =>
+                        ui.kit.button(mut v, "up_ap_${u_ix}", if s.online { "Apply" } else { "Load" }, ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, Msg.ApplyUserPreset { idx: u_ix })
+                        ui.kit.button(mut v, "up_rm_${u_ix}", "Delete", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.DeleteUserPreset { idx: u_ix })
+                    }
+                }
+                u = u + 1u64
+            }
+        }
+    })
+
+    if !linux_host() { return }
+    draw_panel(mut v, "c_sys_diag", "Device details", s.machine, |mut v| {
+        let d_st = if s.online { "Connected" } else { "OFFLINE" }
+        let r_st = if s.rgb_available { "Four zones detected" } else { "Preview only" }
+        v.text("diag_caps", s.capabilities, txt_st)
+        v.text("diag_1", "Hardware service: ${d_st}", txt_st)
+        v.text("diag_2", "4-Zone Keyboard Driver: ${r_st}", txt_st)
+        v.text("diag_3", "Controller: pwm_enable=${s.pwm_enable}  ·  pwm1=${s.hw_pwm1}/255  ·  pwm2=${s.hw_pwm2}/255", txt_st)
+        v.text("diag_4", "Active Thermal Profile: ${s.profile}  ·  Fan Mode: ${s.fan_mode}", txt_st)
+        v.row("diag_actions", ui.Box.row(10.0)) { mut v =>
+            ui.kit.button(mut v, "btn_poll_now", "Sync Status Now", ui.kit.ButtonStyle { size: .Sm }, .Dark, Msg.Poll)
+            if s.online { ui.kit.button(mut v, "btn_reinstall", "Restart Linux daemon", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.AwakenDaemon) }
+        }
+    })
+}
+
+fn draw_window(_id: ui.app.Main, s: AppState, mut v: ui.View<Msg>) {
+    let vw = v.width()
+    let inner_w = clamp_f32(vw - 28.0, 420.0, 1840.0)
+    let root_bg = v.style(ui.Style.plain().with_bg(ui.Color.srgb(11u8, 18u8, 23u8, 1.0)))
+    let foot_st = v.style(ui.Style.plain().with_color(ui.Color.srgb(148u8, 178u8, 188u8, 1.0)).with_font(ui.Font { size_pt: 11.0 }))
+
+    v.col("root", ui.Box.fill().with_gap(8.0).with_pad_all(12.0).with_style(root_bg)) { mut v =>
+        draw_header(s, inner_w, mut v)
+
+        v.row("nav_bar", ui.Box.row(10.0).with_align(.Center).with_justify(.SpaceBetween)) { mut v =>
+            v.col("tabs", ui.Box.col(2.0).with_w(.Hug)) { mut v =>
+                v.row("links", ui.Box.row(0.0).with_w(.Hug)) { mut v =>
+                    let names = ["Cooling", "Lighting", "Profiles"]
+                    for i in 0u64..3u64 {
+                        v.col_ix(i, ui.Box { w: .Fixed { pt: 98.0 }, h: .Hug, align: .Center }, |mut v| {
+                            let ink = if i == s.tab { ui.Color.srgb(120u8, 239u8, 204u8, 1.0) } else { ui.Color.srgb(165u8, 190u8, 196u8, 1.0) }
+                            let style = v.style(ui.Style { color: .Some(ink), pad: ui.Insets.xy(10.0, 6.0), radius: 6.0, hover_bg: .Some(ink.with_alpha(0.09)) })
+                            v.button_styled("select", names[i], style, Msg.SetTab { tab: i })
+                        })
+                    }
+                }
+                let x = 14.0 + s.slide * 98.0
+                v.canvas("indicator", ui.Size { w: 294.0, h: 4.0 }) { mut c, _tm =>
+                    c.line(ui.canvas.Pt { x, y: 2.0 }, ui.canvas.Pt { x: x + 70.0, y: 2.0 }, ui.canvas.StrokeStyle { ink: ui.Color.srgb(109u8, 231u8, 195u8, 1.0), width: 2.0, caps: ui.CAP_ROUND })
+                }
+            }
+            if vw > 960.0 { v.text("status_footer", s.status_note, foot_st) }
+        }
+
+        if vw <= 960.0 { v.text("status_small", s.status_note, foot_st) }
+        v.scroll("body_scroll", ui.Box.fill()) { mut v =>
+            v.col("body_col", ui.Box.col(10.0)) { mut v =>
+                if s.tab == 0u64 {
+                    draw_vitals_tab(s, inner_w, mut v)
+                } else if s.tab == 1u64 {
+                    draw_rgb_tab(s, inner_w, mut v)
+                } else {
+                    draw_presets_tab(s, inner_w, mut v)
+                }
+            }
+        }
+    }
+}
+
+fn configure_shell(_s: AppState, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window(ui.app.MAIN, "Hemocore Universal", 1040.0, 820.0)
+    if linux_host() { sh.every("telemetry_poll", std.time.millis(650i64), Msg.Poll) }
+    sh.every("smooth_tick", std.time.millis(16i64), Msg.SmoothTick)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, HcIpc } {
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        let state = init_state()
+        let checked_open = false
+        while r.next(
+            mut state,
+            configure_shell,
+            draw_window,
+            |mut st, move m, mut cmds| handle_msg(mut st, move m, mut cmds)
+        ) {
+            if !checked_open {
+                if !r.is_open(ui.app.MAIN) { return 2u8 }
+                checked_open = true
+            }
+        }
+        0u8
+    }
+}

@@ -1,0 +1,104 @@
+namespace hemocore_universal
+
+test "rgb hex and hsv roundtrip" {
+    let c = RgbColor { r: 200u8, g: 8u8, b: 21u8 }
+    let hx = rgb_to_hex(c)
+    assert hx == "c80815"
+    assert hex_to_rgb("#c80815") == c
+    assert parse_hex_rgb("FF1E2D") == .Some(RgbColor { r: 255u8, g: 30u8, b: 45u8 })
+    assert parse_hex_rgb("zzz").is_none()
+
+    let (h, s, v) = rgb_to_hsv(RgbColor { r: 255u8, g: 0u8, b: 0u8 })
+    let back = hsv_to_rgb(h, s, v)
+    assert back == RgbColor { r: 255u8, g: 0u8, b: 0u8 }
+}
+
+test "fan curve interpolation" {
+    let curve = default_curve()
+    assert interp_curve(curve, 35.0) == 0.0
+    assert interp_curve(curve, 50.0) == 25.0
+    assert interp_curve(curve, 55.0) == 32.5
+    assert interp_curve(curve, 95.0) == 100.0
+}
+
+test "rpc json formatting and status parsing" {
+    let z = default_zones()
+    let cmd = fmt_set_rgb(true, "pulse", z, 85, 4)
+    assert cmd.contains("\"effect\":\"pulse\"")
+    assert cmd.contains("\"6ce5c1\"")
+
+    let sample = r#"{"ok":true,"temps":{"cpu":47.5,"gpu":41.0},"fans":[2100,2200],"pwm":[128,128],"pwm_enable":"1","profile":"balanced","rgb_available":true,"state":{"fan_mode":"curve","fan_pct":[55,55],"curve":[[40,10],[80,90]],"rgb":{"state":true,"effect":"wave","zones":["ff0000","00ff00","0000ff","c80815"],"brightness":90,"speed":6}}}"#
+    let parsed = parse_status_json(sample)
+    assert parsed.is_some()
+    if move parsed is .Some(st) {
+        assert st.online
+        assert st.fan1_rpm == 2100
+        assert st.fan2_rpm == 2200
+        assert st.hw_pwm1 == 128
+        assert st.pwm_enable == "1"
+        assert st.fan_mode == "curve"
+        assert st.effect == "wave"
+        assert st.brightness == 90
+        assert st.zones[0u64] == RgbColor { r: 255u8, g: 0u8, b: 0u8 }
+        assert st.zones[3u64] == RgbColor { r: 200u8, g: 8u8, b: 21u8 }
+    }
+}
+
+test "color input accepts whitespace and rejects invalid digits" {
+    assert parse_hex_rgb("  #aBcDeF ") == parse_hex_rgb("abcdef")
+    assert parse_hex_rgb("#00000g").is_none()
+    assert parse_hex_rgb("1234567").is_none()
+}
+
+test "curve clamps outside the temperature range" {
+    let curve = default_curve()
+    assert interp_curve(curve, 0.0) == 0.0
+    assert interp_curve(curve, 120.0) == 100.0
+}
+
+test "incomplete daemon responses are ignored" {
+    assert parse_status_json("   ").is_none()
+    assert parse_status_json("{").is_none()
+}
+
+test "native preset locations" {
+    assert config_folder(1u8, "/Users/a", "", "") == "/Users/a/Library/Application Support/Hemocore Universal"
+    assert config_folder(0u8, "/home/a", "", "") == "/home/a/.config/hemocore-universal"
+    assert config_folder(0u8, "/home/a", "", "/cfg") == "/cfg/hemocore-universal"
+    assert config_folder(2u8, "", "C:/Roaming", "") == "C:/Roaming/Hemocore Universal"
+}
+
+test "Linux host detection" {
+    provide { std.sys.Host } {
+        if std.sys.Fs.exists("/proc/sys/kernel/ostype")? {
+            assert linux_host()
+        }
+    }
+}
+
+test "telemetry without profile or PWM support" {
+    let sample = r#"{"ok":true,"temps":{"cpu":51.0},"fans":[1400,0],"pwm":[0,0],"profile":null,"pwm_enable":null}"#
+    let reading = parse_status_json(sample)
+    assert reading.is_some()
+    if move reading is .Some(st) {
+        assert st.fan1_rpm == 1400
+        assert st.online
+    }
+}
+
+test "sensor routing excludes unrelated temperature probes" {
+    assert cpu_source("coretemp")
+    assert cpu_source("k10temp")
+    assert gpu_source("amdgpu")
+    assert gpu_source("nouveau")
+    assert !cpu_source("nvme")
+    assert !gpu_source("BAT1")
+}
+
+test "motion interpolation is independent of tick spacing" {
+    let a = motion_gain(0.016)
+    let b = motion_gain(0.032)
+    let difference = (a + (1.0 - a) * a) - b
+    assert difference > -0.0001 && difference < 0.0001
+    assert motion_gain(0.0) == 0.0
+}
